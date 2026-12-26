@@ -16,6 +16,8 @@
 // @license      MIT
 // @homepageURL  https://github.com/takomitkm/github-fork-actions-userscripts
 // @supportURL   https://github.com/takomitkm/github-fork-actions-userscripts/issues
+// @updateURL    https://raw.githubusercontent.com/takomitkm/github-fork-actions-userscripts/main/auto-enable-actions-after-fork.user.js
+// @downloadURL  https://raw.githubusercontent.com/takomitkm/github-fork-actions-userscripts/main/auto-enable-actions-after-fork.user.js
 // ==/UserScript==
 
 /*
