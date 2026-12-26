@@ -16,7 +16,7 @@ Click the <a href="https://raw.githubusercontent.com/takomitkm/github-fork-actio
 
 本仓库是唯一维护入口，问题反馈：<a href="https://github.com/takomitkm/github-fork-actions-userscripts/issues" target="_blank">takomitkm/github-fork-actions-userscripts/issues</a>
 
-## [auto-enable-actions-after-fork.user.js](auto-enable-actions-after-fork.user.js) · v3.0.0
+## [auto-enable-actions-after-fork.user.js](auto-enable-actions-after-fork.user.js) · v3.2.0
 
 点击 **Create fork** 之后，自动等新 fork **真正创建完成**，再在**后台标签页**（`active:false`）里打开它的 Actions 页面，自动点击 GitHub 官方的
 **“I understand my workflows, go ahead and enable them”** 授权按钮，完成后自动关闭后台标签页。
@@ -37,7 +37,7 @@ fork 出来的仓库默认禁用 workflows（页面上是
 | 阶段 | 触发页 | 做什么 |
 |---|---|---|
 | **1 记录意图** | `/{owner}/{repo}/fork` | 在 capture 阶段监听表单 `submit` + 按钮点击（按按钮文本 `Create fork` 匹配，**不依赖会变的 CSS class**，如 `span.prc-Button-Label-*`；submit 路径还会核对 submitter 按钮文本，排除「已有 fork」表单）。只记录，不拦截。任务写进 sessionStorage（预测 owner 取 Owner 下拉框选中项，回退 `meta[name=user-login]`）。 |
-| **2 等仓库存在** | 跳转后的 `/{owner}/{repo}` | 轮询 `location.pathname`；仅当 **owner+repo 都与本次点击记录一致**、页面真实渲染出 “forked from ...”（fork 确实建好了）、任务未过期（10 分钟 TTL）才触发；任务**立即消费**防止 SPA 重渲染重复触发；`GM_openInTab(active:false)` 打开后台 Actions 页，URL hash 携带 attempt id。 |
+| **2 等仓库存在** | 跳转后的 `/{owner}/{repo}` | 轮询 `location.pathname`；仅当 **owner+repo 都与本次点击记录一致**、页面是完整的仓库主页（route meta + 仓库 shell + 导航 + 已渲染内容）、fork 表单 / 进度片段已消失、**且页面上不再出现 "Forking ... It should only take a few seconds." 的进行中提示**（双重验证：URL/结构对了还不够，fork 进度条必须真的没了）、任务未过期（10 分钟 TTL）才触发；任务**立即消费**防止 SPA 重渲染重复触发；`GM_openInTab(active:false)` 打开后台 Actions 页，URL hash 携带 attempt id。 |
 | **3 后台授权** | 后台标签页的 Actions 页 | 轮询找 banner 文案 → 按文本 / Primer tooltip-host 模式（`aria-describedby` 指向的 tooltip）定位官方授权按钮 → 点击 → 20 秒内确认 banner 消失 → 结果写回 GM 存储 → 打开方收到通知后关闭后台标签页。 |
 
 存储分工：

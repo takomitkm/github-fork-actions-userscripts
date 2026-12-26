@@ -36,8 +36,13 @@ let btns = [];
 
 const metaEl = { getAttribute: () => 'me' };
 
+// Repository identity used by the complete-repo-page stub below.
+let repoOwner = 'me';
+let repoName = 'r1';
+
 Object.defineProperty(globalThis, 'location', {
   value: {
+    origin: 'https://github.com',
     get pathname() { return path; },
     get hash() { return hash; },
     reload: () => { reloads.n += 1; },
@@ -46,14 +51,85 @@ Object.defineProperty(globalThis, 'location', {
   writable: true,
 });
 
-globalThis.document = {
-  addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
-  querySelector: (sel) => (String(sel).includes('user-login') ? metaEl : null),
-  querySelectorAll: () => btns,
-  getElementById: () => null,
-  body: { get innerText() { return bodyText; } },
+// A full repo page needs route/identity meta, repo shell, nav with an Actions
+// entry, and a rendered react-app. The stub only models the selectors the
+// userscript actually queries (see inspectRepositoryPage).
+function metaAttrs(name) {
+  switch (name) {
+    case 'user-login': return { content: repoOwner };
+    case 'octolytics-dimension-repository_nwo': return { content: `${repoOwner}/${repoName}` };
+    case 'hovercard-subject-tag': return { content: 'repository:12345' };
+    case 'route-pattern': return { content: '/:user_id/:repository' };
+    case 'route-controller': return { content: 'files' };
+    case 'selected-link': return { value: 'repo_source' };
+    default: return null;
+  }
+}
+
+const embeddedEl = { getAttribute: () => 'react-app.embeddedData' };
+const appEl = {
+  getAttribute: () => 'true',
+  querySelector: (sel) => (String(sel).includes('embeddedData') ? embeddedEl : null),
 };
-globalThis.window = { close: () => { winClosed = true; } };
+const contentEl = {
+  id: 'repo-content-pjax-container',
+  get innerText() { return bodyText; },
+  get textContent() { return bodyText; },
+  getAttribute: () => null,
+  hasAttribute: () => false,
+  querySelector: (sel) => {
+    const s = String(sel);
+    if (s.includes('aria-busy') || s.includes('progressbar') || s === 'progress') return null;
+    if (s.includes('react-app[data-ssr="true"]')) return appEl;
+    return null;
+  },
+};
+const frameEl = { id: 'repo-content-turbo-frame', hasAttribute: () => false };
+const mainEl = { id: 'js-repo-pjax-container' };
+const nameLinkEl = {
+  getAttribute: (n) => (n === 'href' ? `/${repoOwner}/${repoName}` : null),
+};
+const navEl = {
+  getAttribute: () => 'Repository',
+  querySelectorAll: () => [
+    { getAttribute: () => `/${repoOwner}/${repoName}` },
+    { getAttribute: () => `/${repoOwner}/${repoName}/actions` },
+  ],
+};
+
+globalThis.document = {
+  title: 'GitHub',
+  readyState: 'complete',
+  documentElement: {},
+  addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
+  removeEventListener: () => {},
+  querySelector(sel) {
+    const s = String(sel);
+    const meta = /^meta\[name="([^"]+)"\]$/.exec(s);
+    if (meta) {
+      const a = metaAttrs(meta[1]);
+      return a ? { getAttribute: (n) => (a[n] != null ? a[n] : null) } : null;
+    }
+    if (s === 'main#js-repo-pjax-container') return mainEl;
+    if (s === '#repo-content-pjax-container') return contentEl;
+    if (s === 'turbo-frame#repo-content-turbo-frame') return frameEl;
+    if (s === 'nav[aria-label="Repository"]') return navEl;
+    if (s === '[data-testid="repo-name-link"]') return nameLinkEl;
+    if (s.includes('form[action')) return null;
+    if (s.includes('include-fragment')) return null;
+    return null;
+  },
+  querySelectorAll: (sel) => (String(sel).includes('button') ? btns : []),
+  getElementById: () => null,
+  body: { get innerText() { return bodyText; }, get textContent() { return bodyText; } },
+};
+globalThis.window = { close: () => { winClosed = true; }, addEventListener: () => {} };
+
+class MutationObserver {
+  observe() {}
+  disconnect() {}
+}
+globalThis.MutationObserver = MutationObserver;
 
 const ssMap = new Map();
 Object.defineProperty(globalThis, 'sessionStorage', {
@@ -115,9 +191,9 @@ await sleep(150);
 check('no trigger on a different repo', openedTabs.length === 0);
 
 path = '/me/r1';
-bodyText = 'quick setup page without the note';
+bodyText = 'Forking me/r1. It should only take a few seconds.';
 await sleep(150);
-check('no trigger while the "forked from" note is missing', openedTabs.length === 0);
+check('no trigger while the fork in-progress banner is still shown', openedTabs.length === 0);
 
 // C. stale task is discarded
 ssMap.set('ghfaa:task', JSON.stringify({ ...task, createdAt: Date.now() - 11 * 60 * 1000 }));

@@ -472,6 +472,28 @@ await withEnv(completeRepoPage(), async (env) => {
     env.pageRef.listenerCount('turbo:load') === 0 && env.pageRef.listenerCount('visibilitychange') === 0);
 });
 
+// 3b. Complete repo page structurally, but the "Forking ... It should only
+//     take a few seconds." in-progress banner is still on screen: the fork
+//     is not actually done yet, so it must NOT trigger.
+await withEnv(completeRepoPage({
+  bodyText: `${NWO} Forking ${NWO}. It should only take a few seconds. Files README Actions`,
+}), async (env) => {
+  env.ssMap.set('ghfaa:task', JSON.stringify({
+    id: 't3b', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
+  }));
+  env.run();
+  await sleep(120);
+  check('fork in-progress banner present: no Actions tab opened', env.openedTabs.length === 0);
+  check('fork in-progress banner present: task kept (not consumed)', env.ssMap.has('ghfaa:task'));
+
+  // Once the banner text disappears, the same page triggers.
+  env.pageRef.state.bodyText = `${NWO} Files README Actions`;
+  env.pageRef.mutate();
+  await sleep(120);
+  check('fork in-progress banner gone: triggers once', env.openedTabs.length === 1);
+  check('fork in-progress banner gone: task consumed', !env.ssMap.has('ghfaa:task'));
+});
+
 // 4. Complete repo page but identity does not match the expected owner/repo.
 await withEnv(completeRepoPage({
   metas: {

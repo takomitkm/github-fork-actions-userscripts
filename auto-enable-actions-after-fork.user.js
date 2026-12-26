@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GitHub - Auto Enable Actions After Fork
 // @namespace    https://github.com/takomitkm
-// @version      3.1.0
-// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page, opens its Actions page in a background tab (active:false), auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
+// @version      3.2.0
+// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone, opens its Actions page in a background tab (active:false), auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
 // @author       takomitkm
 // @match        https://github.com/*
 // @exclude      https://github.com/settings/*
@@ -36,10 +36,12 @@
  *            when the current document is a complete GitHub repository home
  *            page (repository route meta, repository shell + navigation +
  *            rendered repo content, identity meta matching the expected
- *            owner/repo) and the fork form / fork-progress UI is gone. The
- *            task is consumed immediately (SPA-safe), then the fork's Actions
- *            page opens in a background tab (GM_openInTab, active:false) with
- *            an attempt id in the URL hash. Works while the tab is hidden.
+ *            owner/repo) AND the fork form / fork-progress UI is gone AND
+ *            the "Forking <owner>/<repo>. It should only take a few seconds."
+ *            in-progress banner is no longer present. The task is consumed
+ *            immediately (SPA-safe), then the fork's Actions page opens in a
+ *            background tab (GM_openInTab, active:false) with an attempt id
+ *            in the URL hash. Works while the tab is hidden.
  *
  *   Phase 3  The background tab waits for the "Workflows aren't being run on
  *            this forked repository" banner, clicks the official enable
@@ -66,6 +68,12 @@
         enableButtonText: 'I understand my workflows, go ahead and enable them',
         createButtonText: 'Create fork',
         notFoundText: 'This is not the web page you are looking for',
+        // GitHub shows an in-progress banner like
+        //   "Forking owner/repo. It should only take a few seconds."
+        // while the fork is being created. A repo-looking page can already be
+        // on screen while this banner is still up, so the fork is only truly
+        // ready when both anchors are absent from the page text.
+        forkInProgressAnchors: ['forking', 'it should only take a few seconds'],
 
         taskTimeout: 10 * 60 * 1000,  // fork click -> complete repository page must appear within this
         pageTimeout: 90 * 1000,       // background tab: time to find the banner / settle
@@ -356,6 +364,16 @@
         const contentText = normalize(content.innerText || content.textContent || '');
         if (!app || !embedded || contentText.length < 20) {
             return { complete: false, state: 'repo-content-not-rendered', detail: 'repository content is not rendered yet' };
+        }
+
+        // 5. Double-check that the fork has actually finished: a repo-looking
+        //    page can already be mounted while GitHub is still showing the
+        //    "Forking <owner>/<repo>. It should only take a few seconds."
+        //    in-progress banner. Treat any such anchor as "still forking".
+        const forkInProgressText = (bodyText + ' ' + contentText).toLowerCase();
+        const forkAnchor = CONFIG.forkInProgressAnchors.find((anchor) => forkInProgressText.includes(anchor));
+        if (forkAnchor) {
+            return { complete: false, state: 'fork-in-progress', detail: `fork in-progress banner still present ("${forkAnchor}")` };
         }
 
         return { complete: true, state: 'complete-repo-page' };
