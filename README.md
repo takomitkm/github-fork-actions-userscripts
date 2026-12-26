@@ -14,6 +14,70 @@ takomitkm 的 GitHub fork / Actions 自动化用户脚本合集。当前包含 1
 fork 出来的仓库默认禁用 workflows（页面上是
 “Workflows aren't being run on this forked repository”），必须手动进 Actions 页点一次授权。批量 fork 时这一步非常繁琐，而且**不能在点完 Create fork 后立刻访问 Actions**——仓库可能还没建好。本脚本把“等仓库存在 → 后台开 Actions → 自动授权 → 关标签页”整条链路自动化。
 
+### 背景与现状（社区讨论 · 功能建议 · 替代方案）
+
+GitHub 目前没有「新 Fork 自动启用 Actions」的账号级设置。相关社区讨论与做这个脚本的背景：
+
+**社区讨论**
+
+- [Discussion #123380 — Disable actions for all forks by default](https://github.com/orgs/community/discussions/123380)（2024 年）：提议把 Fork 的 Actions 默认关闭；状态 Closed · Unanswered，标记 In Backlog。
+- [Discussion #202396 — Account-level controls to block GitHub Actions runs from forks](https://github.com/orgs/community/discussions/202396)。
+- [#26704 — Stop github actions running on a fork](https://github.com/orgs/community/discussions/26704)：比较完整的历史讨论。主要争议：默认开启——Fork 后可以直接使用 CI，但可能继承上游的定时任务，浪费运行资源、产生通知；默认关闭——避免不必要的工作流运行，但真正想开发和维护 Fork 的人必须手动启用。GitHub 官方文档目前也明确说明 Fork 的工作流默认不运行，需要在 Actions 页面启用。
+- 当时的建议：既然有人提出将 Fork 的 Actions 默认关闭，GitHub 也应该提供对称的可选设置，让用户可以选择默认开启，而不是强制所有 Fork 都采用同一种默认策略。
+
+**takomitkm 提交的正式功能建议**
+
+- [Discussion #214925 — Account-level preference to automatically enable GitHub Actions on forked repositories](https://github.com/orgs/community/discussions/214925)：takomitkm 于 2026 年 12 月 7 日提交，状态 Unanswered。提议内容：
+  - 新 Fork 自动启用 Actions；
+  - 提供批量启用已有 Fork 的选项；
+  - 作为个人账号级别的 opt-in 设置，不改变其他人的默认行为。
+- 注：#123380 是引用的反方背景，不是本人提交的 Discussion。
+
+**目前能找到的替代实现**
+
+1. **GitHub CLI：批量启用已有 Fork**（#214925 下面评论里给出的可直接使用的命令）
+
+   ```bash
+   gh repo list --fork --limit 100 \
+     --json nameWithOwner \
+     -q '.[].nameWithOwner' |
+   while read -r repo; do
+     gh api -X PUT "repos/$repo/actions/permissions" \
+       -f enabled=true
+   done
+   ```
+
+   它通过 GitHub REST API 修改仓库的 Actions 权限。限制：只能处理已有 Fork；新 Fork 仍然默认关闭；需要有对应仓库的管理权限；`--limit 100` 可以调整，但要注意 GitHub CLI 的分页和数量限制。
+
+2. **Tampermonkey / 油猴脚本**：检索到过 GitHub Fork 相关的油猴脚本，但「GitHub Fork Default」实际上是修改 PR 默认目标分支的，不是启用 Actions 的；暂时没有找到一个能够可靠地在创建 Fork 后自动启用 Actions 的现成油猴脚本。
+
+3. **一个值得注意的 API 陷阱**：[Discussion #211109 — How can I detect pending workflow enablement on a fork when the permissions API returns enabled: true?](https://github.com/orgs/community/discussions/211109) 指出：
+   - `GET /repos/{owner}/{repo}/actions/permissions` 返回 `enabled: true`，不代表 Fork 的工作流已经通过首次启用确认；
+   - GitHub 的 Fork 初始启用状态并没有一个明确公开的只读 API 字段；
+   - 所以不能单纯依靠这个 API 判断是否已经完成 Fork 的首次授权。
+
+   另一个相关讨论 [#104281 — Enable actions via API forked repos](https://github.com/orgs/community/discussions/104281)：有人验证了使用 PUT 请求启用 Actions 的方式；但要区分仓库级权限与 Fork 首次启用状态。
+
+**方案对照（调研结论）**
+
+| 方案 | 新 Fork 自动开启 | 已有 Fork 批量开启 |
+|---|---|---|
+| GitHub 原生设置 | 不支持 | 不支持 |
+| GitHub CLI / REST API | 不支持自动应用新 Fork | 有条件支持，不能保证绕过首次启用确认 |
+| Tampermonkey | 暂未找到现成实现 | 暂未找到现成实现 |
+
+→ 本仓库就是「Tampermonkey · 新 Fork 自动开启」这一格的实现（已有 Fork 批量开启仍走上表的 gh CLI 方案）。
+
+**为什么值得做 Tampermonkey 用户脚本**
+
+1. 监听 GitHub 新建 Fork 后的页面跳转；
+2. 识别 Fork 的 Actions 初始禁用提示；
+3. 提供自动启用选项，或者自动点击 GitHub 的确认按钮；
+4. 可以设置只对自己创建的 Fork 生效；
+5. 提供全局开关，允许临时保留默认关闭行为。
+
+它不需要等待 GitHub 修改产品，也不需要修改仓库里的 workflow YAML。调研时没有找到已经实现这一完整功能的现成脚本，因此没有用功能不匹配的油猴脚本冒充解决方案。
+
 ### 安装
 
 需要 Tampermonkey 或 Violentmonkey（不支持 Greasemonkey 4 的 `GM.*` API）。
