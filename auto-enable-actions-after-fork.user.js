@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GitHub - Auto Enable Actions After Fork
 // @namespace    https://github.com/takomitkm
-// @version      3.0.0
-// @description  After you click "Create fork", waits until the new fork actually exists, opens its Actions page in a background tab (active:false), auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
+// @version      3.1.0
+// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page, opens its Actions page in a background tab (active:false), auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
 // @author       takomitkm
 // @match        https://github.com/*
 // @exclude      https://github.com/settings/*
@@ -29,13 +29,17 @@
  *            classes) into sessionStorage. GitHub's own fork behavior is not
  *            modified in any way.
  *
- *   Phase 2  A poller watches for the post-fork redirect to /OWNER/REPO.
- *            It fires only when owner + repo match what THIS tab submitted,
- *            the page really renders a "forked from" note (i.e. the fork
- *            exists), and the task is still fresh. It consumes the task
- *            immediately (SPA-safe), then opens the fork's Actions page in a
- *            background tab (GM_openInTab, active:false) and passes an
- *            attempt id via the URL hash.
+ *   Phase 2  A MutationObserver plus a polling fallback watch for the page
+ *            that replaces the fork form. URL + owner/repo are necessary but
+ *            NOT sufficient: GitHub can already show /OWNER/REPO while the
+ *            tab still displays the fork-creation flow. The task fires only
+ *            when the current document is a complete GitHub repository home
+ *            page (repository route meta, repository shell + navigation +
+ *            rendered repo content, identity meta matching the expected
+ *            owner/repo) and the fork form / fork-progress UI is gone. The
+ *            task is consumed immediately (SPA-safe), then the fork's Actions
+ *            page opens in a background tab (GM_openInTab, active:false) with
+ *            an attempt id in the URL hash. Works while the tab is hidden.
  *
  *   Phase 3  The background tab waits for the "Workflows aren't being run on
  *            this forked repository" banner, clicks the official enable
@@ -62,13 +66,12 @@
         enableButtonText: 'I understand my workflows, go ahead and enable them',
         createButtonText: 'Create fork',
         notFoundText: 'This is not the web page you are looking for',
-        forkedFromText: 'forked from',
 
-        taskTimeout: 10 * 60 * 1000,  // fork click -> fork page must appear within this
+        taskTimeout: 10 * 60 * 1000,  // fork click -> complete repository page must appear within this
         pageTimeout: 90 * 1000,       // background tab: time to find the banner / settle
         verifyTimeout: 20 * 1000,     // after clicking enable: time to confirm banner gone
         attemptTTL: 15 * 60 * 1000,   // GM attempt records older than this get pruned
-        pollInterval: 500,
+        pollInterval: 500,            // fallback poll; MutationObserver drives the fast path
         maxReloads: 2,                // reloads allowed when the Actions page 404s
     };
 
@@ -79,7 +82,7 @@
     const log = (...args) => console.info('[Fork Auto Actions]', ...args);
     const normalize = (text) => (text || '').replace(/\s+/g, ' ').trim();
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const fresh = (t) => typeof t === 'number' && Date.now() - t < CONFIG.taskTimeout;
+    const fresh = (t, now = Date.now()) => typeof t === 'number' && now - t < CONFIG.taskTimeout;
     const uuid = () => (crypto.randomUUID
         ? crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -127,11 +130,13 @@
     // ---------------------------------------------------------------
 
     function inferForkOwner(form) {
-        // The Owner dropdown: a <select name="id"> whose selected option text
-        // is the login. Falls back to the logged-in user meta tag.
+        // The Owner dropdown: a <select> whose selected option text is the
+        // login. Falls back to the logged-in user meta tag.
         try {
             const scope = form || document;
-            const select = scope.querySelector('select[name="id"], select[data-scoped-search-url]');
+            const select = scope.querySelector(
+                'select[name="owner"], select[name="owner_id"], select[name="id"], select[data-scoped-search-url]'
+            );
             if (select && select.selectedIndex >= 0) {
                 const option = select.options[select.selectedIndex];
                 const name = normalize(option && (option.textContent || ''));
@@ -140,6 +145,18 @@
         } catch { /* keep falling back */ }
         const meta = document.querySelector('meta[name="user-login"]');
         return meta ? normalize(meta.getAttribute('content')) : '';
+    }
+
+    function inferForkRepoName(form, fallback) {
+        // The fork form has a "Repository name" field; the user may rename
+        // the fork, so prefer that value when the submitted form exposes it.
+        if (!form) return fallback;
+        try {
+            const input = form.querySelector('input[name="name"], input[name="repo_name"], input[name="repository_name"]');
+            const value = input ? normalize(input.value || '') : '';
+            if (value && /^[A-Za-z0-9._-]+$/.test(value)) return value;
+        } catch { /* keep the upstream name */ }
+        return fallback;
     }
 
     function recordForkIntent(form) {
@@ -151,15 +168,19 @@
             id: uuid(),
             upstream,
             owner: inferForkOwner(form) || segments[0],
-            repo: segments[1],
+            repo: inferForkRepoName(form, segments[1]),
             createdAt: Date.now(),
         };
         if (!task.owner || !task.repo) {
             log('Could not infer owner/repo for the fork intent; skipping.');
             return;
         }
+        // Replace any previous task and restart the watcher right away, so a
+        // tab switched to the background still finishes the detection.
+        stopForkMonitor();
         ss.set(TASK_KEY, task);
         log('Fork creation intent recorded:', `${task.owner}/${task.repo}`, `(${task.id})`);
+        startForkMonitor();
     }
 
     document.addEventListener('submit', (event) => {
@@ -190,9 +211,264 @@
     }, true);
 
     // ---------------------------------------------------------------
-    // Phase 2: wait for the post-fork redirect, then open the fork's
-    // Actions page in a background tab.
+    // Phase 2: wait until GitHub has finished the fork and the tab shows a
+    // complete repository page, then open the fork's Actions page in a
+    // background tab.
     // ---------------------------------------------------------------
+
+    // Structural markers below were checked against live github.com pages on
+    // 2026-12-26 (repository home + forked repository home). They are semantic
+    // hooks (ids, route meta tags, data-testid, aria-label), not hashed CSS
+    // class names, so Primer class renames do not break them.
+    const REPO_ROUTE_PATTERN = '/:user_id/:repository';
+
+    const monitor = {
+        observer: null,
+        pollTimer: 0,
+        expiryTimer: 0,
+        listeners: [],
+        running: false,
+        done: false,
+        lastState: '',
+        scheduled: false,
+    };
+
+    function pathSegments() {
+        return location.pathname.replace(/\/+$/, '').split('/').filter(Boolean);
+    }
+
+    function sameRepo(a, b) {
+        return String(a || '').toLowerCase() === String(b || '').toLowerCase();
+    }
+
+    function metaContent(name) {
+        const el = document.querySelector(`meta[name="${name}"]`);
+        return el ? normalize(el.getAttribute('content') || '') : '';
+    }
+
+    function metaValue(name) {
+        const el = document.querySelector(`meta[name="${name}"]`);
+        return el ? normalize(el.getAttribute('value') || el.getAttribute('content') || '') : '';
+    }
+
+    function pathOfHref(href) {
+        if (!href) return '';
+        try {
+            return new URL(href, location.origin || 'https://github.com').pathname.replace(/\/+$/, '');
+        } catch { return ''; }
+    }
+
+    function hasCreateForkControl() {
+        const candidates = document.querySelectorAll(
+            'button, input[type="submit"], input[type="button"], [role="button"]'
+        );
+        for (const el of candidates) {
+            const label = normalize(el.textContent || el.value || '');
+            if (label === CONFIG.createButtonText) return true;
+        }
+        return false;
+    }
+
+    // Is the current document a *complete* repository home page for the
+    // expected owner/repo? URL + owner/repo alone are not enough: GitHub may
+    // already show /OWNER/REPO while the fork flow is still on screen.
+    function inspectRepositoryPage(task) {
+        const segments = pathSegments();
+        if (segments.length !== 2) {
+            return { complete: false, state: 'not-repo-home', detail: `path ${location.pathname} is not a repository home` };
+        }
+        if (!sameRepo(segments[0], task.owner) || !sameRepo(segments[1], task.repo)) {
+            return { complete: false, state: 'other-repo', detail: `path ${location.pathname} is not ${task.owner}/${task.repo}` };
+        }
+
+        // Login page, 404 page and other non-repository pages.
+        if (metaContent('route-controller') === 'sessions') {
+            return { complete: false, state: 'login-page', detail: 'GitHub sign-in page' };
+        }
+        const title = normalize(document.title || '');
+        if (/^Page not found/i.test(title)) {
+            return { complete: false, state: 'not-found', detail: 'GitHub 404 page' };
+        }
+        const bodyText = normalize(document.body && document.body.innerText);
+        if (bodyText.includes(CONFIG.notFoundText)) {
+            return { complete: false, state: 'not-found', detail: 'GitHub 404 page' };
+        }
+
+        // 1. Repository route + identity metadata. These <meta> tags are
+        //    emitted by GitHub's repository controller, not by the fork flow.
+        const nwo = metaContent('octolytics-dimension-repository_nwo');
+        if (!sameRepo(nwo, `${task.owner}/${task.repo}`)) {
+            return { complete: false, state: 'identity-mismatch', detail: `page identity is "${nwo || 'missing'}"` };
+        }
+        const subject = metaContent('hovercard-subject-tag');
+        if (!subject.startsWith('repository:')) {
+            return { complete: false, state: 'identity-mismatch', detail: 'hovercard-subject-tag is not a repository' };
+        }
+        if (metaContent('route-pattern') !== REPO_ROUTE_PATTERN || metaContent('route-controller') !== 'files') {
+            return { complete: false, state: 'not-repo-route', detail: 'route meta does not describe a repository home' };
+        }
+        if (metaValue('selected-link') !== 'repo_source') {
+            return { complete: false, state: 'not-repo-home', detail: `selected-link is "${metaValue('selected-link') || 'missing'}"` };
+        }
+
+        // 2. Fork form / fork-progress UI must be gone.
+        if (document.querySelector('form[action$="/fork"], form[action*="/fork/"]') || hasCreateForkControl()) {
+            return { complete: false, state: 'fork-flow-form', detail: 'fork creation form is still on the page' };
+        }
+        if (document.querySelector('include-fragment[src*="/fork"], poll-include-fragment[src*="/fork"]')) {
+            return { complete: false, state: 'fork-flow-pending', detail: 'fork progress fragment is still on the page' };
+        }
+
+        // 3. Complete repository shell: main container, repository navigation
+        //    with an Actions entry, repo header linking to this exact repo.
+        const main = document.querySelector('main#js-repo-pjax-container');
+        const content = document.querySelector('#repo-content-pjax-container');
+        const frame = document.querySelector('turbo-frame#repo-content-turbo-frame');
+        const nav = document.querySelector('nav[aria-label="Repository"]');
+        if (!main || !content || !frame || !nav) {
+            return { complete: false, state: 'incomplete-repo-shell', detail: 'repository page shell is not rendered yet' };
+        }
+        const nameLink = document.querySelector('[data-testid="repo-name-link"]');
+        if (!nameLink || !sameRepo(pathOfHref(nameLink.getAttribute('href')), `/${task.owner}/${task.repo}`)) {
+            return { complete: false, state: 'repo-header-mismatch', detail: 'repository header does not link to the expected repo' };
+        }
+        const expectedActions = `/${task.owner}/${task.repo}/actions`.toLowerCase();
+        let navHasActions = false;
+        for (const link of nav.querySelectorAll('a[href]')) {
+            if (pathOfHref(link.getAttribute('href')).toLowerCase() === expectedActions) {
+                navHasActions = true;
+                break;
+            }
+        }
+        if (!navHasActions) {
+            return { complete: false, state: 'repo-nav-incomplete', detail: 'repository navigation has no Actions entry' };
+        }
+
+        // 4. Repository content must be rendered (not a loading / progress
+        //    placeholder). Live repository home pages ship an SSR react-app
+        //    with embeddedData inside #repo-content-pjax-container.
+        if (frame.hasAttribute('busy') || content.getAttribute('aria-busy') === 'true' ||
+            content.querySelector('[aria-busy="true"], progress, [role="progressbar"]')) {
+            return { complete: false, state: 'repo-content-loading', detail: 'repository content is still loading' };
+        }
+        const app = content.querySelector('react-app[data-ssr="true"]');
+        const embedded = app && app.querySelector('script[data-target="react-app.embeddedData"]');
+        const contentText = normalize(content.innerText || content.textContent || '');
+        if (!app || !embedded || contentText.length < 20) {
+            return { complete: false, state: 'repo-content-not-rendered', detail: 'repository content is not rendered yet' };
+        }
+
+        return { complete: true, state: 'complete-repo-page' };
+    }
+
+    function checkForkTask() {
+        if (!monitor.running || monitor.done) return;
+        const task = ss.get(TASK_KEY);
+        if (!task || typeof task !== 'object') {
+            stopForkMonitor();
+            return;
+        }
+        if (!fresh(task.createdAt)) {
+            ss.del(TASK_KEY);
+            log('Fork task timed out before a complete repository page appeared; task cleared.');
+            stopForkMonitor();
+            return;
+        }
+
+        const result = inspectRepositoryPage(task);
+        if (!result.complete) {
+            if (result.state !== monitor.lastState) {
+                monitor.lastState = result.state;
+                log(`Still waiting (${result.state}): ${result.detail}`);
+            }
+            return;
+        }
+
+        // Consume the task before opening anything, so SPA re-renders and
+        // MutationObserver callbacks can never open a second Actions tab.
+        ss.del(TASK_KEY);
+        monitor.done = true;
+        stopForkMonitor();
+        log(`Complete repository page confirmed: ${task.owner}/${task.repo}`);
+        openActionsInBackground(task);
+    }
+
+    function scheduleForkCheck() {
+        if (!monitor.running || monitor.done || monitor.scheduled) return;
+        monitor.scheduled = true;
+        const run = () => {
+            monitor.scheduled = false;
+            checkForkTask();
+        };
+        if (typeof queueMicrotask === 'function') queueMicrotask(run);
+        else Promise.resolve().then(run);
+    }
+
+    function stopForkMonitor() {
+        if (monitor.observer) {
+            try { monitor.observer.disconnect(); } catch { /* ignore */ }
+            monitor.observer = null;
+        }
+        if (monitor.pollTimer) { clearInterval(monitor.pollTimer); monitor.pollTimer = 0; }
+        if (monitor.expiryTimer) { clearTimeout(monitor.expiryTimer); monitor.expiryTimer = 0; }
+        for (const { target, type, fn } of monitor.listeners) {
+            try { target.removeEventListener(type, fn, true); } catch { /* ignore */ }
+        }
+        monitor.listeners = [];
+        monitor.running = false;
+        monitor.scheduled = false;
+    }
+
+    function startForkMonitor() {
+        const task = ss.get(TASK_KEY);
+        if (!task || typeof task !== 'object') return;
+        if (monitor.running) {
+            scheduleForkCheck();
+            return;
+        }
+        monitor.running = true;
+        monitor.done = false;
+        monitor.lastState = '';
+
+        // Primary: DOM mutations (works in hidden tabs; not subject to timer
+        // throttling). Polling below is only a fallback for missed mutations
+        // and for the task expiry check.
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+            try {
+                monitor.observer = new MutationObserver(scheduleForkCheck);
+                monitor.observer.observe(document.documentElement, {
+                    childList: true,
+                    subtree: true,
+                    characterData: true,
+                });
+            } catch { monitor.observer = null; }
+        }
+
+        const onPageEvent = () => scheduleForkCheck();
+        const docEvents = ['turbo:load', 'turbo:render', 'turbo:frame-load', 'pjax:end', 'pageshow', 'visibilitychange'];
+        for (const type of docEvents) {
+            document.addEventListener(type, onPageEvent, true);
+            monitor.listeners.push({ target: document, type, fn: onPageEvent });
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('popstate', onPageEvent);
+            monitor.listeners.push({ target: window, type: 'popstate', fn: onPageEvent });
+        }
+
+        monitor.pollTimer = setInterval(checkForkTask, CONFIG.pollInterval);
+
+        const remaining = Math.max(0, task.createdAt + CONFIG.taskTimeout - Date.now());
+        monitor.expiryTimer = setTimeout(() => {
+            const current = ss.get(TASK_KEY);
+            if (!current || !fresh(current.createdAt)) {
+                ss.del(TASK_KEY);
+                log('Fork task timed out before a complete repository page appeared; task cleared.');
+                stopForkMonitor();
+            }
+        }, remaining + 50);
+
+        checkForkTask();
+    }
 
     function openActionsInBackground(task) {
         const attemptId = uuid();
@@ -245,37 +521,14 @@
         }, CONFIG.pageTimeout + CONFIG.verifyTimeout + 15000);
     }
 
-    function maybeOpenActions() {
-        const task = ss.get(TASK_KEY);
-        if (!task || typeof task !== 'object') return;
-        if (!fresh(task.createdAt)) {
-            ss.del(TASK_KEY);
-            return; // keep polling: the same tab may fork another repo later
+    // A tab that reloads while a fork task is still pending resumes watching.
+    if (!(location.hash || '').startsWith(HASH_PREFIX)) {
+        const pending = ss.get(TASK_KEY);
+        if (pending && typeof pending === 'object') {
+            if (fresh(pending.createdAt)) startForkMonitor();
+            else ss.del(TASK_KEY);
         }
-
-        // Only react to the redirect for THIS fork click: the current page must
-        // belong to the target repo predicted at click time...
-        const segments = location.pathname.replace(/\/+$/, '').split('/').filter(Boolean);
-        if (segments.length < 2) return;
-        const upstreamSegments = String(task.upstream || '').split('/').filter(Boolean);
-        if (upstreamSegments.length === 2 &&
-            segments[0] === upstreamSegments[0] && segments[1] === upstreamSegments[1]) {
-            return; // still on the upstream repo (e.g. "fork queued" dialog)
-        }
-        if (segments[0] !== task.owner || segments[1] !== task.repo) return;
-        if (segments[2] === 'actions') return; // the background tab's own page
-
-        // ...and the fork must actually exist (GitHub renders a
-        // "forked from ..." note on fork pages).
-        const bodyText = normalize(document.body && document.body.innerText).toLowerCase();
-        if (!bodyText.includes(CONFIG.forkedFromText)) return;
-
-        // Consume the task first so SPA re-renders cannot double-fire.
-        ss.del(TASK_KEY);
-        openActionsInBackground(task);
     }
-
-    setInterval(maybeOpenActions, CONFIG.pollInterval);
 
     // ---------------------------------------------------------------
     // Phase 3: the background tab on the fork's Actions page.
