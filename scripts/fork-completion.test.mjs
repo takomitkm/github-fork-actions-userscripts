@@ -18,8 +18,8 @@ const srcRaw = readFileSync(
 );
 // Compress timers so the suite finishes in a few seconds.
 const src = srcRaw
-  .replace('taskTimeout: 10 * 60 * 1000,', 'taskTimeout: 500,')
-  .replace('pollInterval: 500,', 'pollInterval: 20,')
+  .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
+  .replace('pollInterval: 5000,', 'pollInterval: 20,')
   .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
 if (src === srcRaw) throw new Error('fork-completion: CONFIG replace failed (script changed?)');
 
@@ -253,7 +253,7 @@ function completeRepoPage(overrides = {}) {
 // Sandbox runner
 // ---------------------------------------------------------------------------
 
-function createEnv(page) {
+function createEnv(page, scriptSrc = src) {
   const ssMap = new Map();
   const gm = new Map();
   const openedTabs = [];
@@ -322,7 +322,7 @@ function createEnv(page) {
     ssMap,
     openedTabs,
     timers,
-    run() { vm.runInContext(src, ctx); },
+    run() { vm.runInContext(scriptSrc, ctx); },
     fireCreateForkClick() {
       const btn = { textContent: 'Create fork' };
       page.document.dispatch('click', {
@@ -345,7 +345,7 @@ async function withEnv(page, fn) {
 // Tests
 // ---------------------------------------------------------------------------
 
-// 0. Clicking Create fork immediately records the task and starts watching.
+// 0. Clicking Create fork immediately records the task (target unresolved yet) and starts watching.
 await withEnv(makePage({
   pathname: '/up/r1/fork',
   metas: { 'user-login': { content: OWNER } },
@@ -353,30 +353,45 @@ await withEnv(makePage({
   env.run();
   env.fireCreateForkClick();
   const task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
-  check('click records task with expected owner/repo immediately',
-    task && task.owner === OWNER && task.repo === REPO && task.upstream === '/up/r1');
+  check('click records task with upstream only (owner/repo not guessed at click time)',
+    task && task.upstream === '/up/r1' && !task.owner && !task.repo && task.targetResolved === false);
   check('monitor starts as soon as the intent is recorded', env.pageRef.activeObservers() === 1);
 });
 
-// 0b. Form submit with a renamed fork records the renamed repository.
+// 0b. The fork target is resolved from the actual URL the browser navigates to,
+//     not from the form. A renamed fork is detected via the real redirect URL.
 await withEnv(makePage({
   pathname: '/up/r1/fork',
   metas: { 'user-login': { content: OWNER } },
+  contentText: 'main README.md scripts LICENSE files in the repository',
 }), async (env) => {
   env.run();
-  const form = Object.create(env.ctx.HTMLFormElement.prototype);
-  form.getAttribute = (name) => (name === 'action' ? '/up/r1/fork' : null);
-  form.querySelector = (sel) => {
-    if (String(sel).includes('input[name="name"]')) return { value: 'r1-renamed' };
-    return null;
+  env.fireCreateForkClick();
+
+  // Simulate GitHub redirecting to the (possibly renamed) fork at /me/r1-renamed.
+  env.pageRef.state.pathname = '/me/r1-renamed';
+  env.pageRef.state.title = 'GitHub - me/r1-renamed';
+  env.pageRef.state.bodyText = 'me/r1-renamed forked from up/r1 Files README Actions';
+  env.pageRef.state.metas = {
+    'route-controller': { content: 'files' },
+    'octolytics-dimension-repository_nwo': { content: 'me/r1-renamed' },
+    'hovercard-subject-tag': { content: 'repository:12345' },
+    'route-pattern': { content: '/:user_id/:repository' },
+    'selected-link': { value: 'repo_source' },
   };
-  env.pageRef.document.dispatch('submit', {
-    target: form,
-    submitter: { textContent: 'Create fork' },
-  });
+  env.pageRef.state.shell = true;
+  env.pageRef.state.nav = true;
+  env.pageRef.state.nameLinkHref = '/me/r1-renamed';
+  env.pageRef.state.navActionsHref = '/me/r1-renamed/actions';
+  env.pageRef.state.app = true;
+  env.pageRef.state.contentText = 'main README.md scripts LICENSE files in the repository';
+  env.pageRef.mutate();
+  await sleep(120);
+
   const task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
-  check('renamed fork: expected repo comes from the form repository-name field',
-    task && task.owner === OWNER && task.repo === 'r1-renamed' && task.upstream === '/up/r1');
+  check('renamed fork: target resolved from the actual redirect URL (not the form)',
+    task === null && env.openedTabs.length === 1 &&
+    env.openedTabs[0].url.startsWith('https://github.com/me/r1-renamed/actions#ghfaa='));
 });
 
 // 1. URL already points at the target repo, but the fork flow is still shown.
@@ -660,13 +675,49 @@ for (const [label, page] of [
 ]) {
   await withEnv(page, async (env) => {
     env.ssMap.set('ghfaa:task', JSON.stringify({
-      id: 't9', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
+      id: 't9', upstream: '/up/r1', owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now(),
     }));
     env.run();
     await sleep(80);
     check(`${label}: no trigger`, env.openedTabs.length === 0);
   });
 }
+
+// 10. Consecutive 404s on the fork target abort the task after maxNotFound tries.
+//     Use a no-poll source so each check is driven explicitly by a DOM mutation.
+const noPollSrc = srcRaw
+  .replace('pollInterval: 5000,', 'pollInterval: 60000,')
+  .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
+const notFoundPage = makePage({
+  pathname: `/${NWO}`,
+  title: 'Page not found · GitHub',
+  bodyText: 'This is not the web page you are looking for',
+});
+await withEnv(notFoundPage, async (env) => {
+  const env10 = createEnv(notFoundPage, noPollSrc);
+  try {
+    env10.ssMap.set('ghfaa:task', JSON.stringify({
+      id: 't10', upstream: '/up/r1', owner: OWNER, repo: REPO,
+      targetResolved: true, notFoundCount: 0, createdAt: Date.now(),
+    }));
+    env10.run();
+    // env10.run() already performs one check (404 attempt 1)
+    const after1 = JSON.parse(env10.ssMap.get('ghfaa:task') || 'null');
+    check('404 x1: task kept (retrying)', after1 && after1.notFoundCount === 1 && env10.openedTabs.length === 0);
+
+    env10.pageRef.mutate();
+    await sleep(30);
+    const after2 = JSON.parse(env10.ssMap.get('ghfaa:task') || 'null');
+    check('404 x2: task kept (retrying)', after2 && after2.notFoundCount === 2 && env10.openedTabs.length === 0);
+
+    env10.pageRef.mutate();
+    await sleep(30);
+    check('404 x3: task aborted', !env10.ssMap.has('ghfaa:task') && env10.openedTabs.length === 0);
+    check('404 x3: watcher stopped', notFoundPage.activeObservers() === 0);
+  } finally {
+    env10.timers.cleanup();
+  }
+});
 
 console.log(failures === 0 ? 'FORK COMPLETION: PASS' : `FORK COMPLETION: FAIL (${failures} failure(s))`);
 if (typeof Deno !== 'undefined') Deno.exit(failures ? 1 : 0);

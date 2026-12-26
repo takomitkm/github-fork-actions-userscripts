@@ -17,7 +17,7 @@ const srcRaw = readFileSync(
 // Compress the timers so the harness finishes in seconds.
 const src = srcRaw
   .replace('pageTimeout: 90 * 1000,', 'pageTimeout: 3000,')
-  .replace('pollInterval: 500,', 'pollInterval: 20,')
+  .replace('pollInterval: 5000,', 'pollInterval: 20,')
   .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
 if (src === srcRaw) throw new Error('smoke: CONFIG replace failed (script changed?)');
 
@@ -172,8 +172,8 @@ function fireCreateForkClick() {
 path = '/up/r1/fork';
 fireCreateForkClick();
 const task = JSON.parse(ssMap.get('ghfaa:task'));
-check('intent recorded with inferred owner (meta user-login)',
-  task && task.owner === 'me' && task.repo === 'r1');
+check('intent recorded (upstream only; target not guessed)',
+  task && task.upstream === '/up/r1' && !task.owner && !task.repo && task.targetResolved === false);
 check('intent captures upstream repo', task && task.upstream === '/up/r1');
 
 // B. non-trigger guards
@@ -182,21 +182,13 @@ bodyText = 'anything';
 await sleep(150);
 check('no trigger while still on the upstream repo page', openedTabs.length === 0);
 
-path = '/other/r1';
-await sleep(150);
-check('no trigger on a different owner', openedTabs.length === 0);
-
-path = '/me/notthis';
-await sleep(150);
-check('no trigger on a different repo', openedTabs.length === 0);
-
 path = '/me/r1';
 bodyText = 'Forking me/r1. It should only take a few seconds.';
 await sleep(150);
 check('no trigger while the fork in-progress banner is still shown', openedTabs.length === 0);
 
-// C. stale task is discarded
-ssMap.set('ghfaa:task', JSON.stringify({ ...task, createdAt: Date.now() - 11 * 60 * 1000 }));
+// C. stale task is discarded (task TTL is 1h)
+ssMap.set('ghfaa:task', JSON.stringify({ ...task, createdAt: Date.now() - 61 * 60 * 1000 }));
 await sleep(150);
 check('stale task is discarded', !ssMap.has('ghfaa:task') && openedTabs.length === 0);
 

@@ -16,7 +16,7 @@ Click the <a href="https://raw.githubusercontent.com/takomitkm/github-fork-actio
 
 本仓库是唯一维护入口，问题反馈：<a href="https://github.com/takomitkm/github-fork-actions-userscripts/issues" target="_blank">takomitkm/github-fork-actions-userscripts/issues</a>
 
-## [auto-enable-actions-after-fork.user.js](auto-enable-actions-after-fork.user.js) · v3.2.0
+## [auto-enable-actions-after-fork.user.js](auto-enable-actions-after-fork.user.js) · v3.3.0
 
 点击 **Create fork** 之后，自动等新 fork **真正创建完成**，再在**后台标签页**（`active:false`）里打开它的 Actions 页面，自动点击 GitHub 官方的
 **“I understand my workflows, go ahead and enable them”** 授权按钮，完成后自动关闭后台标签页。
@@ -36,8 +36,8 @@ fork 出来的仓库默认禁用 workflows（页面上是
 
 | 阶段 | 触发页 | 做什么 |
 |---|---|---|
-| **1 记录意图** | `/{owner}/{repo}/fork` | 在 capture 阶段监听表单 `submit` + 按钮点击（按按钮文本 `Create fork` 匹配，**不依赖会变的 CSS class**，如 `span.prc-Button-Label-*`；submit 路径还会核对 submitter 按钮文本，排除「已有 fork」表单）。只记录，不拦截。任务写进 sessionStorage（预测 owner 取 Owner 下拉框选中项，回退 `meta[name=user-login]`）。 |
-| **2 等仓库存在** | 跳转后的 `/{owner}/{repo}` | 轮询 `location.pathname`；仅当 **owner+repo 都与本次点击记录一致**、页面是完整的仓库主页（route meta + 仓库 shell + 导航 + 已渲染内容）、fork 表单 / 进度片段已消失、**且页面上不再出现 "Forking ... It should only take a few seconds." 的进行中提示**（双重验证：URL/结构对了还不够，fork 进度条必须真的没了）、任务未过期（10 分钟 TTL）才触发；任务**立即消费**防止 SPA 重渲染重复触发；`GM_openInTab(active:false)` 打开后台 Actions 页，URL hash 携带 attempt id。 |
+| **1 记录意图** | `/{owner}/{repo}/fork` | 在 capture 阶段监听表单 `submit` + 按钮点击（按按钮文本 `Create fork` 匹配，**不依赖会变的 CSS class**，如 `span.prc-Button-Label-*`；submit 路径还会核对 submitter 按钮文本，排除「已有 fork」表单）。只记录，不拦截；此时**只存上游 `/{owner}/{repo}` 与点击时间，不猜 fork 目标**（owner 下拉框、repo 名称字段都不采信）。 |
+| **2 等仓库存在** | 点击后浏览器实际跳转到的 URL | fork 目标由**浏览器实际跳转到的两段路径**决定（第一个非上游的 `/{owner}/{repo}`），支持重命名/组织 fork。MutationObserver 驱动快速路径，兜底轮询 **起步 5s**，随等待时长梯度降频到 10s / 20s / 30s / 60s，1 小时超时中止；目标仓库连续 3 次 404 也中止。仅当页面是完整的仓库主页（route meta + 仓库 shell + 导航 + 已渲染内容、身份 meta 与解析出的 owner/repo 一致）、fork 表单 / 进度片段已消失、**且页面上不再出现 "Forking ... It should only take a few seconds." 的进行中提示**（双重验证）才触发；任务**立即消费**防止 SPA 重渲染重复触发；`GM_openInTab(active:false)` 打开后台 Actions 页，URL hash 携带 attempt id。 |
 | **3 后台授权** | 后台标签页的 Actions 页 | 轮询找 banner 文案 → 按文本 / Primer tooltip-host 模式（`aria-describedby` 指向的 tooltip）定位官方授权按钮 → 点击 → 20 秒内确认 banner 消失 → 结果写回 GM 存储 → 打开方收到通知后关闭后台标签页。 |
 
 存储分工：
@@ -47,18 +47,18 @@ fork 出来的仓库默认禁用 workflows（页面上是
 
 防呆设计：
 
-- 任务 TTL 10 分钟、attempt TTL 15 分钟；打开方有 125 秒看门狗强制收尾，后台标签页不会永久残留。
+- 任务 TTL 1 小时（随等待时长梯度降频轮询）、attempt TTL 15 分钟；打开方有 125 秒看门狗强制收尾，后台标签页不会永久残留。
+- 目标仓库连续 3 次 404（不可访问）立即中止；若中途恢复正常则计数清零。
 - Actions 页短暂 404（“fork queued” 异步建库）时自动重载，最多 2 次。
 - 授权点击后 20 秒内 banner 没消失 → 如实报 `failed`，**不假装成功**。
 - 按钮定位同时兼容“文字在按钮内”与“文字在 tooltip 里（按钮本身无文字）”两种 Primer 形态。
 
 ### 覆盖范围与已知限制
 
-- 适用于所有仓库的 fork；只对**本次点击**创建的 fork 生效（owner/repo 匹配 + 任务新鲜度双重校验），手动浏览旧 fork 不会触发。
-- fork 到组织时，owner 推断依赖 Owner 下拉框选中项；推断不到就静默放弃本轮（不会误开别的仓库的 Actions）。
+- 适用于所有仓库的 fork；只对**本次点击**创建的 fork 生效（fork 目标必须来自实际跳转 URL + 任务新鲜度校验），手动浏览旧 fork 不会触发。
 - `active:false` 是向浏览器请求后台打开，个别浏览器配置下仍可能短暂抢占焦点。
 - GitHub 更改 banner 或授权按钮文案会导致脚本超时并报 `failed`（不会误点别的按钮）；界面语言非英文时同理（按英文文案匹配）。
-- 超大仓库的 fork 进入异步队列（“fork queued”）时，redirect 可能先落回上游页；脚本会继续等，但你需在 10 分钟 TTL 内访问一次新 fork 页面才会触发。
+- 超大仓库的 fork 进入异步队列（“fork queued”）时，redirect 可能先落回上游页；脚本会继续等，但你需在 1 小时 TTL 内访问一次新 fork 页面才会触发。
 - 仅覆盖 `github.com`，不支持 GitHub Enterprise。
 
 ### 隐私
@@ -67,21 +67,22 @@ fork 出来的仓库默认禁用 workflows（页面上是
 
 ### 手动测试清单
 
-1. 打开任意上游仓库 `/fork` → 点 Create fork → Console 出现 `Fork creation intent recorded: owner/repo`。
-2. 跳转到 `/{你}/{repo}` → 出现 `Fork page reached ... opening Actions in a background tab`。
+1. 打开任意上游仓库 `/fork` → 点 Create fork → Console 出现 `Fork creation intent recorded: /upstream/repo ... target comes from the actual URL after redirect`。
+2. 跳转到浏览器实际的目标 `/{你}/{repo}` → Console 出现 `Fork target resolved from the actual browser URL: ...`，然后 `Fork page reached ... opening Actions in a background tab`。
 3. 后台标签页打开 Actions → 自动点击授权 → `done workflows enabled` → 后台标签页自动关闭。
 4. 对一个 Actions 已启用的 fork 重复一遍 → 出现 `no disabled-workflow banner (already enabled or no workflows)`。
-5. 等超过 10 分钟再手动访问该 fork 首页 → 不应有任何动作（任务已过期）。
+5. 等超过 1 小时再手动访问该 fork 首页 → 不应有任何动作（任务已过期）；目标仓库连续 3 次 404 也会中止。
 
 ### 开发自测
 
-`scripts/smoke.mjs` 是纯 stub 冒烟测试（无浏览器），用 Deno 跑：
+`scripts/smoke.mjs` 与 `scripts/fork-completion.test.mjs` 是纯 stub 测试（无浏览器），用 Deno / Node 跑：
 
 ```
 deno run -A --no-check scripts/smoke.mjs
+node scripts/fork-completion.test.mjs
 ```
 
-它驱动三条真实序列：fork 页面记录意图 → 跳转检测（含 4 种不该触发的守卫 + 过期任务清理）→ 后台 Actions 页授权并回报 `done`。真实浏览器行为仍以「手动测试清单」为准（stub 不能替代真 DOM）。
+覆盖意图记录、实际 URL 解析目标（含重命名 fork）、fork 进行中提示双重验证、梯度降频/TTL/404 三次中止、后台授权与去重。真实浏览器行为仍以「手动测试清单」为准（stub 不能替代真 DOM）。
 
 ### 背景与现状（社区讨论 · 功能建议 · 替代方案）
 

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GitHub - Auto Enable Actions After Fork
 // @namespace    https://github.com/takomitkm
-// @version      3.2.0
-// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone, opens its Actions page in a background tab (active:false), auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
+// @version      3.3.0
+// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (target resolved from the actual URL the browser navigates to), opens its Actions page in a background tab (active:false), auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
 // @author       takomitkm
 // @match        https://github.com/*
 // @exclude      https://github.com/settings/*
@@ -26,22 +26,27 @@
  *   Phase 1  On any fork form page (/OWNER/REPO/fork), passive capture-phase
  *            listeners record the user's "Create fork" intent (form submit or
  *            button click, matched by button text — never by fragile CSS
- *            classes) into sessionStorage. GitHub's own fork behavior is not
- *            modified in any way.
+ *            classes) into sessionStorage. Only the upstream page is stored;
+ *            the fork target (owner/repo) is NOT guessed. GitHub's own fork
+ *            behavior is not modified in any way.
  *
- *   Phase 2  A MutationObserver plus a polling fallback watch for the page
- *            that replaces the fork form. URL + owner/repo are necessary but
- *            NOT sufficient: GitHub can already show /OWNER/REPO while the
- *            tab still displays the fork-creation flow. The task fires only
- *            when the current document is a complete GitHub repository home
- *            page (repository route meta, repository shell + navigation +
- *            rendered repo content, identity meta matching the expected
- *            owner/repo) AND the fork form / fork-progress UI is gone AND
- *            the "Forking <owner>/<repo>. It should only take a few seconds."
- *            in-progress banner is no longer present. The task is consumed
- *            immediately (SPA-safe), then the fork's Actions page opens in a
- *            background tab (GM_openInTab, active:false) with an attempt id
- *            in the URL hash. Works while the tab is hidden.
+ *   Phase 2  A MutationObserver plus a polling fallback (starts at 5s, backs
+ *            off to 10s/20s/30s/60s for long forks, aborts at 1h) watch for the
+ *            page that replaces the fork form. The fork target is resolved from
+ *            the URL the browser actually navigates to (the first two-segment
+ *            path that is not the upstream repo) — never predicted at click
+ *            time. URL + owner/repo are necessary but NOT sufficient: GitHub
+ *            can already show /OWNER/REPO while the tab still displays the
+ *            fork-creation flow. The task fires only when the current document
+ *            is a complete GitHub repository home page (repository route meta,
+ *            repository shell + navigation + rendered repo content, identity
+ *            meta matching the resolved owner/repo) AND the fork form /
+ *            fork-progress UI is gone AND the "Forking <owner>/<repo>. It
+ *            should only take a few seconds." in-progress banner is no longer
+ *            present. Three consecutive 404s on the target repo also abort.
+ *            The task is consumed immediately (SPA-safe), then the fork's
+ *            Actions page opens in a background tab (GM_openInTab, active:false)
+ *            with an attempt id in the URL hash. Works while the tab is hidden.
  *
  *   Phase 3  The background tab waits for the "Workflows aren't being run on
  *            this forked repository" banner, clicks the official enable
@@ -75,11 +80,18 @@
         // ready when both anchors are absent from the page text.
         forkInProgressAnchors: ['forking', 'it should only take a few seconds'],
 
-        taskTimeout: 10 * 60 * 1000,  // fork click -> complete repository page must appear within this
+        taskTimeout: 60 * 60 * 1000,  // fork click -> complete repository page must appear within this (1h)
         pageTimeout: 90 * 1000,       // background tab: time to find the banner / settle
         verifyTimeout: 20 * 1000,     // after clicking enable: time to confirm banner gone
         attemptTTL: 15 * 60 * 1000,   // GM attempt records older than this get pruned
-        pollInterval: 500,            // fallback poll; MutationObserver drives the fast path
+        pollInterval: 5000,           // fallback poll starts at 5s; MutationObserver drives the fast path
+        pollBackoff: [                // for long forks, back off the fallback poll
+            { afterMs: 60 * 1000, intervalMs: 10 * 1000 },
+            { afterMs: 5 * 60 * 1000, intervalMs: 20 * 1000 },
+            { afterMs: 15 * 60 * 1000, intervalMs: 30 * 1000 },
+            { afterMs: 30 * 60 * 1000, intervalMs: 60 * 1000 },
+        ],
+        maxNotFound: 3,               // abort after this many consecutive 404 checks on the target repo
         maxReloads: 2,                // reloads allowed when the Actions page 404s
     };
 
@@ -91,6 +103,7 @@
     const normalize = (text) => (text || '').replace(/\s+/g, ' ').trim();
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const fresh = (t, now = Date.now()) => typeof t === 'number' && now - t < CONFIG.taskTimeout;
+    const freshAttempt = (t, now = Date.now()) => typeof t === 'number' && now - t < CONFIG.attemptTTL;
     const uuid = () => (crypto.randomUUID
         ? crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -137,57 +150,25 @@
     // GitHub's SPA (turbo) navigation.
     // ---------------------------------------------------------------
 
-    function inferForkOwner(form) {
-        // The Owner dropdown: a <select> whose selected option text is the
-        // login. Falls back to the logged-in user meta tag.
-        try {
-            const scope = form || document;
-            const select = scope.querySelector(
-                'select[name="owner"], select[name="owner_id"], select[name="id"], select[data-scoped-search-url]'
-            );
-            if (select && select.selectedIndex >= 0) {
-                const option = select.options[select.selectedIndex];
-                const name = normalize(option && (option.textContent || ''));
-                if (name && !/\s/.test(name)) return name;
-            }
-        } catch { /* keep falling back */ }
-        const meta = document.querySelector('meta[name="user-login"]');
-        return meta ? normalize(meta.getAttribute('content')) : '';
-    }
-
-    function inferForkRepoName(form, fallback) {
-        // The fork form has a "Repository name" field; the user may rename
-        // the fork, so prefer that value when the submitted form exposes it.
-        if (!form) return fallback;
-        try {
-            const input = form.querySelector('input[name="name"], input[name="repo_name"], input[name="repository_name"]');
-            const value = input ? normalize(input.value || '') : '';
-            if (value && /^[A-Za-z0-9._-]+$/.test(value)) return value;
-        } catch { /* keep the upstream name */ }
-        return fallback;
-    }
-
-    function recordForkIntent(form) {
+    function recordForkIntent() {
         if (!CONFIG.forkPageRe.test(location.pathname)) return;
 
         const segments = location.pathname.replace(/\/+$/, '').split('/').filter(Boolean);
         const upstream = `/${segments[0]}/${segments[1]}`;
         const task = {
             id: uuid(),
-            upstream,
-            owner: inferForkOwner(form) || segments[0],
-            repo: inferForkRepoName(form, segments[1]),
+            upstream,             // only the page where Create fork was clicked
+            owner: '',            // resolved later from the URL the browser navigates to
+            repo: '',
+            targetResolved: false,
+            notFoundCount: 0,
             createdAt: Date.now(),
         };
-        if (!task.owner || !task.repo) {
-            log('Could not infer owner/repo for the fork intent; skipping.');
-            return;
-        }
         // Replace any previous task and restart the watcher right away, so a
         // tab switched to the background still finishes the detection.
         stopForkMonitor();
         ss.set(TASK_KEY, task);
-        log('Fork creation intent recorded:', `${task.owner}/${task.repo}`, `(${task.id})`);
+        log('Fork creation intent recorded:', upstream, `(${task.id}) — target comes from the actual URL after redirect`);
         startForkMonitor();
     }
 
@@ -205,7 +186,7 @@
         try {
             actionPath = new URL(form.getAttribute('action') || location.href, location.origin).pathname;
         } catch { actionPath = ''; }
-        if (/\/fork\/?$/.test(actionPath)) recordForkIntent(form);
+        if (/\/fork\/?$/.test(actionPath)) recordForkIntent();
     }, true);
 
     document.addEventListener('click', (event) => {
@@ -215,7 +196,7 @@
             : null;
         if (!button) return;
         const label = normalize(button.textContent || button.value || '');
-        if (label === CONFIG.createButtonText) recordForkIntent(null);
+        if (label === CONFIG.createButtonText) recordForkIntent();
     }, true);
 
     // ---------------------------------------------------------------
@@ -379,6 +360,30 @@
         return { complete: true, state: 'complete-repo-page' };
     }
 
+    // Resolve the fork target from the URL the browser actually navigated to
+    // after Create fork — never from a guess made at click time. The first
+    // two-segment path that is not the upstream repo becomes the target.
+    function resolveForkTarget(task) {
+        if (task.targetResolved && task.owner && task.repo) return true;
+        const segments = pathSegments();
+        if (segments.length !== 2) return false;
+        const current = `/${segments[0]}/${segments[1]}`;
+        if (sameRepo(current, task.upstream)) return false;
+        task.owner = segments[0];
+        task.repo = segments[1];
+        task.targetResolved = true;
+        task.notFoundCount = 0;
+        ss.set(TASK_KEY, task);
+        log('Fork target resolved from the actual browser URL:', `${task.owner}/${task.repo}`);
+        return true;
+    }
+
+    function abortForkTask(reason) {
+        ss.del(TASK_KEY);
+        log(reason);
+        stopForkMonitor();
+    }
+
     function checkForkTask() {
         if (!monitor.running || monitor.done) return;
         const task = ss.get(TASK_KEY);
@@ -386,15 +391,34 @@
             stopForkMonitor();
             return;
         }
-        if (!fresh(task.createdAt)) {
-            ss.del(TASK_KEY);
-            log('Fork task timed out before a complete repository page appeared; task cleared.');
-            stopForkMonitor();
+        const now = Date.now();
+        if (typeof task.createdAt !== 'number' || now - task.createdAt >= CONFIG.taskTimeout) {
+            abortForkTask('Fork task timed out before a complete repository page appeared; task cleared.');
+            return;
+        }
+
+        if (!resolveForkTarget(task)) {
+            if (monitor.lastState !== 'awaiting-target-url') {
+                monitor.lastState = 'awaiting-target-url';
+                log(`Waiting for the browser to navigate to the fork target URL (currently ${location.pathname})`);
+            }
             return;
         }
 
         const result = inspectRepositoryPage(task);
         if (!result.complete) {
+            if (result.state === 'not-found') {
+                task.notFoundCount = (Number(task.notFoundCount) || 0) + 1;
+                ss.set(TASK_KEY, task);
+                log(`Fork target ${task.owner}/${task.repo} is not reachable (404 attempt ${task.notFoundCount}/${CONFIG.maxNotFound}).`);
+                if (task.notFoundCount >= CONFIG.maxNotFound) {
+                    abortForkTask(`Fork target ${task.owner}/${task.repo} is not reachable after ${task.notFoundCount} attempts; aborting.`);
+                    return;
+                }
+            } else if (Number(task.notFoundCount)) {
+                task.notFoundCount = 0;
+                ss.set(TASK_KEY, task);
+            }
             if (result.state !== monitor.lastState) {
                 monitor.lastState = result.state;
                 log(`Still waiting (${result.state}): ${result.detail}`);
@@ -422,12 +446,35 @@
         else Promise.resolve().then(run);
     }
 
+    // Poll delay grows with elapsed time: 5s at first, then 10s / 20s / 30s /
+    // 60s as the fork takes longer (the task itself is aborted at 1h).
+    function pollIntervalFor(task) {
+        let interval = CONFIG.pollInterval;
+        const elapsed = Date.now() - (Number(task.createdAt) || Date.now());
+        for (const step of CONFIG.pollBackoff) {
+            if (elapsed >= step.afterMs) interval = step.intervalMs;
+        }
+        return interval;
+    }
+
+    function scheduleNextPoll() {
+        if (!monitor.running || monitor.done) return;
+        const task = ss.get(TASK_KEY);
+        if (!task || typeof task !== 'object') return;
+        monitor.pollTimer = setTimeout(() => {
+            monitor.pollTimer = 0;
+            if (!monitor.running || monitor.done) return;
+            checkForkTask();
+            scheduleNextPoll();
+        }, pollIntervalFor(task));
+    }
+
     function stopForkMonitor() {
         if (monitor.observer) {
             try { monitor.observer.disconnect(); } catch { /* ignore */ }
             monitor.observer = null;
         }
-        if (monitor.pollTimer) { clearInterval(monitor.pollTimer); monitor.pollTimer = 0; }
+        if (monitor.pollTimer) { clearTimeout(monitor.pollTimer); monitor.pollTimer = 0; }
         if (monitor.expiryTimer) { clearTimeout(monitor.expiryTimer); monitor.expiryTimer = 0; }
         for (const { target, type, fn } of monitor.listeners) {
             try { target.removeEventListener(type, fn, true); } catch { /* ignore */ }
@@ -473,19 +520,17 @@
             monitor.listeners.push({ target: window, type: 'popstate', fn: onPageEvent });
         }
 
-        monitor.pollTimer = setInterval(checkForkTask, CONFIG.pollInterval);
-
         const remaining = Math.max(0, task.createdAt + CONFIG.taskTimeout - Date.now());
         monitor.expiryTimer = setTimeout(() => {
             const current = ss.get(TASK_KEY);
-            if (!current || !fresh(current.createdAt)) {
-                ss.del(TASK_KEY);
-                log('Fork task timed out before a complete repository page appeared; task cleared.');
-                stopForkMonitor();
+            if (!current || typeof current.createdAt !== 'number' ||
+                Date.now() - current.createdAt >= CONFIG.taskTimeout) {
+                abortForkTask('Fork task timed out before a complete repository page appeared; task cleared.');
             }
         }, remaining + 50);
 
         checkForkTask();
+        if (monitor.running && !monitor.done) scheduleNextPoll();
     }
 
     function openActionsInBackground(task) {
@@ -588,7 +633,7 @@
 
         (async () => {
             const rec = readAttempts()[attemptId];
-            if (!rec || rec.status !== 'opening' || !fresh(rec.t)) {
+            if (!rec || rec.status !== 'opening' || !freshAttempt(rec.t)) {
                 log('No matching pending attempt for this tab; nothing to do.');
                 return;
             }
