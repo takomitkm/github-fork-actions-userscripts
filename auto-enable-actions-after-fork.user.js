@@ -13,7 +13,7 @@
 // @grant        GM_getValue
 // @grant        GM_addValueChangeListener
 // @icon         https://github.githubassets.com/favicons/favicon.svg
-// @license      MIT
+// @license      Apache-2.0
 // @homepageURL  https://github.com/takomitkm/github-fork-actions-userscripts
 // @supportURL   https://github.com/takomitkm/github-fork-actions-userscripts/issues
 // @updateURL    https://raw.githubusercontent.com/takomitkm/github-fork-actions-userscripts/main/auto-enable-actions-after-fork.user.js

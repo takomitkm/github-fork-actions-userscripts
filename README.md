@@ -107,11 +107,11 @@ GitHub 目前没有「新 Fork 自动启用 Actions」的账号级设置。相�
 1. **GitHub CLI：批量启用已有 Fork**（#214925 下面评论里给出的可直接使用的命令）
 
    ```bash
-   gh repo list --fork --limit 100 \
-     --json nameWithOwner \
+   gh repo list --fork --limit 100 \\
+     --json nameWithOwner \\
      -q '.[].nameWithOwner' |
    while read -r repo; do
-     gh api -X PUT "repos/$repo/actions/permissions" \
+     gh api -X PUT "repos/$repo/actions/permissions" \\
        -f enabled=true
    done
    ```
@@ -149,4 +149,4 @@ GitHub 目前没有「新 Fork 自动启用 Actions」的账号级设置。相�
 
 ## License
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)
