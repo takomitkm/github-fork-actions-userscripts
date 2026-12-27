@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GitHub - Auto Enable Actions After Fork
 // @namespace    https://github.com/takomitkm
-// @version      3.3.1
-// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (target resolved from the actual URL the browser navigates to), opens its Actions page in a background tab (active:false), auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
+// @version      3.4.0
+// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (the 1-hour window starts only once the browser has actually landed on the target repository URL), opens its Actions page in a background tab (active:false), auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
 // @author       takomitkm
 // @match        https://github.com/*
 // @exclude      https://github.com/settings/*
@@ -23,26 +23,42 @@
 /*
  * Three phases (details in README.md):
  *
- *   Phase 1  On any fork form page (/OWNER/REPO/fork), passive capture-phase
- *            listeners record the user's "Create fork" intent (form submit or
- *            button click, matched by button text — never by fragile CSS
- *            classes) into sessionStorage. A submit counts when (a) its
- *            submitter is the "Create fork" button, or (b) event.submitter is
- *            null and the submitted form is confirmed to be the fork form.
- *            Being on a fork form page also arms the URL-transition watch on
- *            its own (page-state detection), so a missed submit listener can
- *            never prevent the redirect from being detected. Only the
- *            upstream page is stored; the fork target (owner/repo) is NOT
- *            guessed. GitHub's own fork behavior is not modified in any way.
+ * Phase 1 is split into two stages with different clocks:
+ *
+ *   Stage A (waiting for the fork navigation) — on a fork form page
+ *            (/OWNER/REPO/fork), passive capture-phase listeners record the
+ *            user's "Create fork" intent (form submit or button click, matched
+ *            by button text — never by fragile CSS classes) as lightweight
+ *            PENDING state in sessionStorage, and being on a fork page arms a
+ *            lightweight URL-transition watch on its own (page-state
+ *            detection), so a missed submit listener can never prevent the
+ *            redirect from being detected. NO formal task is created here and
+ *            the 1-hour completion TTL does NOT run: time spent sitting on the
+ *            fork page costs nothing. A submit counts when (a) its submitter
+ *            is the "Create fork" button, or (b) event.submitter is null and
+ *            the submitted form is confirmed to be the fork form. The pending
+ *            state only stores the upstream page; the fork target
+ *            (owner/repo) is NOT guessed. GitHub's own fork behavior is not
+ *            modified in any way.
+ *
+ *   Stage B (waiting for the fork to be created) — the formal task is created
+ *            only once BOTH conditions are confirmed: an intent was captured
+ *            (Create fork submit/click, or a pending armed from the fork page
+ *            itself), and the URL has actually left the fork flow and landed
+ *            on a repository that is NOT the upstream and whose identity says
+ *            it is this fork (octolytics parent meta = the upstream repo;
+ *            fallback: the repository belongs to the signed-in user). At that
+ *            moment — not at fork-page open, click, or submit — the task
+ *            record (owner/repo resolved from the landing URL) is written and
+ *            the 1-hour TTL clock starts. An ordinary repository navigation
+ *            without any pending intent can never start a task.
  *
  *   Phase 2  A MutationObserver plus a polling fallback (starts at 5s, backs
- *            off to 10s/20s/30s/60s for long forks, aborts at 1h) watch for the
- *            page that replaces the fork form. The fork target is resolved from
- *            the URL the browser actually navigates to (the first two-segment
- *            path that is not the upstream repo) — never predicted at click
- *            time. URL + owner/repo are necessary but NOT sufficient: GitHub
- *            can already show /OWNER/REPO while the tab still displays the
- *            fork-creation flow. The task fires only when the current document
+ *            off to 10s/20s/30s/60s for long forks, aborts at 1h measured from
+ *            the target-URL confirmation) verify the landed page. URL +
+ *            owner/repo are necessary but NOT sufficient: GitHub can already
+ *            show /OWNER/REPO while the tab still displays the fork-creation
+ *            flow. The task fires only when the current document
  *            is a complete GitHub repository home page (repository route meta,
  *            repository shell + navigation + rendered repo content, identity
  *            meta matching the resolved owner/repo) AND the fork form /
@@ -60,7 +76,8 @@
  *            through GM storage, and gets closed by the opener tab.
  *
  * Storage layout:
- *   sessionStorage "ghfaa:task"     — fork intent of this tab (dies with it)
+ *   sessionStorage "ghfaa:pending"  — stage-A fork intent + URL watch state (dies with the tab)
+ *   sessionStorage "ghfaa:task"     — formal fork task, created only at target-URL confirmation
  *   GM storage     "ghfaa:attempts" — cross-tab map { [attemptId]: record }
  */
 
@@ -85,7 +102,8 @@
         // ready when both anchors are absent from the page text.
         forkInProgressAnchors: ['forking', 'it should only take a few seconds'],
 
-        taskTimeout: 60 * 60 * 1000,  // fork click -> complete repository page must appear within this (1h)
+        taskTimeout: 60 * 60 * 1000,  // target URL confirmed -> complete repository page must appear within this (1h)
+        pendingTtl: 30 * 60 * 1000,   // stage A only: how long a fork-page intent stays valid while waiting for the navigation (NOT the 1h completion clock)
         pageTimeout: 90 * 1000,       // background tab: time to find the banner / settle
         verifyTimeout: 20 * 1000,     // after clicking enable: time to confirm banner gone
         attemptTTL: 15 * 60 * 1000,   // GM attempt records older than this get pruned
@@ -101,13 +119,13 @@
     };
 
     const TASK_KEY = 'ghfaa:task';
+    const PENDING_KEY = 'ghfaa:pending';
     const ATTEMPTS_KEY = 'ghfaa:attempts';
     const HASH_PREFIX = '#ghfaa=';
 
     const log = (...args) => console.info('[Fork Auto Actions]', ...args);
     const normalize = (text) => (text || '').replace(/\s+/g, ' ').trim();
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const fresh = (t, now = Date.now()) => typeof t === 'number' && now - t < CONFIG.taskTimeout;
     const freshAttempt = (t, now = Date.now()) => typeof t === 'number' && now - t < CONFIG.attemptTTL;
     const uuid = () => (crypto.randomUUID
         ? crypto.randomUUID()
@@ -149,48 +167,77 @@
     }
 
     // ---------------------------------------------------------------
-    // Phase 1: record the "Create fork" intent on fork form pages.
+    // Stage A (phase 1): record the "Create fork" intent on fork form pages
+    // and keep a lightweight URL-transition watch. This stage never creates
+    // the formal task and never starts the 1h completion TTL — time spent
+    // sitting on the fork page must not burn the fork-completion wait. The
+    // formal task (phase 2) is created only when the URL is confirmed to have
+    // landed on the target new repository (stage B gate below).
     // Listeners are attached once on document (capture phase) and gate on
     // the current pathname at event time, so they keep working across
     // GitHub's SPA (turbo) navigation.
     // ---------------------------------------------------------------
 
-    function recordForkIntent(trigger = 'event') {
-        if (!CONFIG.forkPageRe.test(location.pathname)) return;
-
-        const segments = location.pathname.replace(/\/+$/, '').split('/').filter(Boolean);
-        const upstream = `/${segments[0]}/${segments[1]}`;
-        const task = {
-            id: uuid(),
-            upstream,             // only the page where Create fork was clicked
-            owner: '',            // resolved later from the URL the browser navigates to
-            repo: '',
-            targetResolved: false,
-            notFoundCount: 0,
-            createdAt: Date.now(),
-        };
-        // Replace any previous task and restart the watcher right away, so a
-        // tab switched to the background still finishes the detection.
-        stopForkMonitor();
-        ss.set(TASK_KEY, task);
-        if (trigger === 'fork-page') {
-            log('Fork page armed for URL-transition detection:', upstream, `(${task.id})`);
-        } else {
-            log('Fork creation intent recorded:', upstream, `(${task.id}) — target comes from the actual URL after redirect`);
-        }
-        startForkMonitor();
+    function forkUpstream() {
+        if (!CONFIG.forkPageRe.test(location.pathname)) return '';
+        const segments = pathSegments();
+        return `/${segments[0]}/${segments[1]}`;
     }
 
-    // Page-state detection: being on a fork form page is itself a signal that
-    // a fork flow is in progress. Arm the URL-transition watch from that state
-    // even when neither the submit nor the click listener captured an action,
-    // so the target repository URL is still discovered after the navigation.
-    // Scoped strictly to fork pages — ordinary GitHub pages never get a task.
+    function readPending() {
+        const pending = ss.get(PENDING_KEY);
+        return pending && typeof pending === 'object' && typeof pending.armedAt === 'number'
+            ? pending
+            : null;
+    }
+
+    function freshPending(pending, now = Date.now()) {
+        return now - pending.armedAt < CONFIG.pendingTtl;
+    }
+
+    // Recording an intent only writes stage-A pending state. A new intent
+    // replaces any previous pending (one fork flow per tab at a time) and
+    // drops a formal task the tab has navigated away from; it never starts
+    // the completion TTL by itself.
+    function recordForkIntent(source) {
+        const upstream = forkUpstream();
+        if (!upstream) return;
+        const pending = {
+            upstream,       // the page where Create fork was clicked (or armed from)
+            source,         // 'submit' | 'click' | 'page'
+            armedAt: Date.now(),
+        };
+        ss.del(TASK_KEY);          // this tab left any previous fork flow
+        stopForkMonitor();
+        ss.set(PENDING_KEY, pending);
+        if (source === 'page') {
+            log('Fork page armed for URL-transition watch (stage A — no formal task, no 1h TTL yet):', upstream);
+        } else {
+            log('Fork creation intent recorded via', source,
+                '(stage A — no formal task, no 1h TTL yet):', upstream,
+                '— the 1h watch starts only when the target repository URL is confirmed');
+        }
+        startPendingWatch();
+    }
+
+    // Page-state detection: being on a fork form page arms the lightweight
+    // URL-transition watch on its own, so a missed submit/click listener can
+    // still identify the later navigation (stage B additionally verifies the
+    // landing page really is a fork of this upstream). This creates pending
+    // state only — never a formal task, never the 1h TTL.
     function armForkPageWatch() {
-        if (!CONFIG.forkPageRe.test(location.pathname)) return;
-        const pending = ss.get(TASK_KEY);
-        if (pending && typeof pending === 'object' && fresh(pending.createdAt)) return;
-        recordForkIntent('fork-page');
+        const upstream = forkUpstream();
+        if (!upstream) return;
+        if (ss.get(TASK_KEY)) return;   // a formal task is in flight; leave it alone
+        const pending = readPending();
+        if (pending && freshPending(pending) && pending.upstream === upstream) {
+            if (!monitor.running) startPendingWatch();
+            else scheduleForkCheck();
+            return;
+        }
+        // No pending yet, an expired one, or a different fork page (the user
+        // switched the fork source): arm fresh pending for THIS upstream.
+        recordForkIntent('page');
     }
 
     // Is the submitted form GitHub's fork form? Its action is the fork page
@@ -214,13 +261,14 @@
         //   - submitter === null: the submission is still valid (implicit
         //     Enter-key submission or programmatic submit), so capture when
         //     the submitted form itself is confirmed to be GitHub's fork form.
+        // Either branch records stage-A intent only — no task, no 1h TTL.
         if (event.submitter) {
             const label = normalize(event.submitter.textContent || event.submitter.value || '');
             if (label !== CONFIG.createButtonText) return;
-            recordForkIntent();
+            recordForkIntent('submit');
             return;
         }
-        if (isForkForm(form)) recordForkIntent();
+        if (isForkForm(form)) recordForkIntent('submit');
     }, true);
 
     document.addEventListener('click', (event) => {
@@ -230,20 +278,24 @@
             : null;
         if (!button) return;
         const label = normalize(button.textContent || button.value || '');
-        if (label === CONFIG.createButtonText) recordForkIntent();
+        // Click alone is intent only; the task waits for the URL confirmation.
+        if (label === CONFIG.createButtonText) recordForkIntent('click');
     }, true);
 
     // GitHub navigations are SPA (Turbo/pjax) and do not re-inject the script,
     // so re-check fork-page state on navigation events. The handler only arms
-    // on fork pages and never creates tasks for any other page.
+    // the stage-A watch on fork pages and never creates tasks for any other page.
     for (const type of ['turbo:render', 'pjax:end']) {
         document.addEventListener(type, () => armForkPageWatch(), true);
     }
 
     // ---------------------------------------------------------------
-    // Phase 2: wait until GitHub has finished the fork and the tab shows a
-    // complete repository page, then open the fork's Actions page in a
-    // background tab.
+    // Phase 2: once the URL is confirmed to have landed on the target new
+    // repository (stage B gate), the formal task exists with its 1h TTL
+    // started; wait until the tab shows a complete repository page, then open
+    // the fork's Actions page in a background tab. While only stage-A pending
+    // state exists, the same watch runs in "pending" mode: it observes URL
+    // transitions but creates no task and burns no completion TTL.
     // ---------------------------------------------------------------
 
     // Structural markers below were checked against live github.com pages on
@@ -401,48 +453,120 @@
         return { complete: true, state: 'complete-repo-page' };
     }
 
-    // Resolve the fork target from the URL the browser actually navigated to
-    // after Create fork — never from a guess made at click time. The first
-    // two-segment path that is not the upstream repo becomes the target.
-    function resolveForkTarget(task) {
-        if (task.targetResolved && task.owner && task.repo) return true;
+    // Stage B gate: has the URL actually landed on the target new repository
+    // (not the fork flow, not the upstream, and verifiably THIS fork)? Leaving
+    // /fork alone is not enough — the landing page's identity must match the
+    // expected fork:
+    //   - exactly a two-segment repository path (not /O/R/fork, /O/R/forks, …);
+    //   - not the upstream repo the fork was started from;
+    //   - the page's octolytics parent meta names the upstream repo — the one
+    //     reliable "this is the fork of <upstream>" signal GitHub emits on
+    //     every forked repository page;
+    //   - only when the parent meta is missing entirely (transitional DOM),
+    //     fall back to "is a fork AND owned by the signed-in user" — never an
+    //     arbitrary repository.
+    // Returns true only after the formal task has been created by the caller.
+    function confirmForkLanding(pending) {
         const segments = pathSegments();
         if (segments.length !== 2) return false;
         const current = `/${segments[0]}/${segments[1]}`;
-        if (sameRepo(current, task.upstream)) return false;
-        task.owner = segments[0];
-        task.repo = segments[1];
-        task.targetResolved = true;
-        task.notFoundCount = 0;
+        if (sameRepo(current, pending.upstream)) return false;
+        const upstreamNwo = pending.upstream.replace(/^\//, '');
+        const parent = metaContent('octolytics-dimension-repository_parent_nwo');
+        if (parent) return sameRepo(parent, upstreamNwo);
+        const login = metaContent('user-login');
+        return Boolean(login) &&
+            metaContent('octolytics-dimension-repository_is_fork') === 'true' &&
+            sameRepo(segments[0], login);
+    }
+
+    // Create the formal task at the moment the target URL is confirmed. The
+    // 1-hour completion TTL starts here — not at fork-page open, click, or
+    // submit — and the (possibly long) stage-A waiting time is not counted.
+    function promotePendingToTask(pending) {
+        const segments = pathSegments();
+        const task = {
+            id: uuid(),
+            upstream: pending.upstream,
+            owner: segments[0],      // resolved from the actual landing URL
+            repo: segments[1],
+            targetResolved: true,
+            notFoundCount: 0,
+            createdAt: Date.now(),   // start of the 1h completion window
+        };
+        ss.del(PENDING_KEY);
         ss.set(TASK_KEY, task);
-        log('Fork target resolved from the actual browser URL:', `${task.owner}/${task.repo}`);
-        return true;
+        monitor.lastState = '';
+        armExpiry();
+        log('Target repository URL confirmed:', `${task.owner}/${task.repo}`,
+            `(fork of ${task.upstream}) — formal task created; the 1h completion TTL starts now.`);
+        return task;
+    }
+
+    // Stage-A check: watch for the navigation from the fork flow to the target
+    // repository. Never creates a task unless confirmForkLanding passes; clears
+    // stale pending state so it cannot accumulate forever.
+    function checkPendingNavigation(now = Date.now()) {
+        const pending = readPending();
+        if (!pending) {
+            if (!ss.get(TASK_KEY)) stopForkMonitor();
+            return null;
+        }
+        // Still inside this upstream's fork flow (fork form, fork variants, or
+        // the upstream page a queued fork redirects back to): the user's wait
+        // is live, so the watch stays armed — stage A must never consume the
+        // completion TTL, and an idle-open fork page is not a stale record.
+        const here = location.pathname || '';
+        if (here === pending.upstream || here.startsWith(`${pending.upstream}/`)) {
+            if (now - pending.armedAt >= 1000) {
+                pending.armedAt = now;
+                ss.set(PENDING_KEY, pending);
+            }
+            if (monitor.lastState !== 'awaiting-target-url') {
+                monitor.lastState = 'awaiting-target-url';
+                log(`Stage A: watching for the fork target URL (currently ${location.pathname})`);
+            }
+            return null;
+        }
+        // Away from the fork flow: the landing must be confirmed within the
+        // pending window (page identity may still be rendering), otherwise the
+        // intent is stale and the temporary state is dropped — no formal task
+        // was ever created, so nothing else needs cleaning up.
+        if (!freshPending(pending, now)) {
+            ss.del(PENDING_KEY);
+            log('Fork URL watch expired before the browser navigated to a confirmed target repository URL; pending state cleared (no task was ever created).');
+            stopForkMonitor();
+            return null;
+        }
+        if (confirmForkLanding(pending)) return promotePendingToTask(pending);
+        if (monitor.lastState !== 'unconfirmed-url') {
+            monitor.lastState = 'unconfirmed-url';
+            log(`Stage A: ${location.pathname} is not a confirmed fork of ${pending.upstream} (wrong path or unverified identity) — no formal task yet.`);
+        }
+        return null;
     }
 
     function abortForkTask(reason) {
         ss.del(TASK_KEY);
+        ss.del(PENDING_KEY);
         log(reason);
         stopForkMonitor();
     }
 
     function checkForkTask() {
         if (!monitor.running || monitor.done) return;
-        const task = ss.get(TASK_KEY);
-        if (!task || typeof task !== 'object') {
-            stopForkMonitor();
-            return;
-        }
         const now = Date.now();
-        if (typeof task.createdAt !== 'number' || now - task.createdAt >= CONFIG.taskTimeout) {
-            abortForkTask('Fork task timed out before a complete repository page appeared; task cleared.');
-            return;
+
+        let task = ss.get(TASK_KEY);
+        if (!task || typeof task !== 'object') {
+            // No formal task yet: stage A. Promote only on target-URL
+            // confirmation; stop when nothing is left to watch.
+            task = checkPendingNavigation(now);
+            if (!task) return;
         }
 
-        if (!resolveForkTarget(task)) {
-            if (monitor.lastState !== 'awaiting-target-url') {
-                monitor.lastState = 'awaiting-target-url';
-                log(`Waiting for the browser to navigate to the fork target URL (currently ${location.pathname})`);
-            }
+        if (typeof task.createdAt !== 'number' || now - task.createdAt >= CONFIG.taskTimeout) {
+            abortForkTask('Fork task timed out before a complete repository page appeared; task cleared.');
             return;
         }
 
@@ -487,8 +611,11 @@
         else Promise.resolve().then(run);
     }
 
-    // Poll delay grows with elapsed time: 5s at first, then 10s / 20s / 30s /
-    // 60s as the fork takes longer (the task itself is aborted at 1h).
+    // Poll delay grows with elapsed time since the formal task started:
+    // 5s at first, then 10s / 20s / 30s / 60s as the fork takes longer (the
+    // task itself is aborted at 1h from that start). Stage A (pending) polls
+    // at the base interval — its own lifetime is governed by pendingTtl,
+    // which is not the completion window.
     function pollIntervalFor(task) {
         let interval = CONFIG.pollInterval;
         const elapsed = Date.now() - (Number(task.createdAt) || Date.now());
@@ -501,13 +628,16 @@
     function scheduleNextPoll() {
         if (!monitor.running || monitor.done) return;
         const task = ss.get(TASK_KEY);
-        if (!task || typeof task !== 'object') return;
+        const pending = task && typeof task === 'object' ? null : readPending();
+        if (!(task && typeof task === 'object') && !pending) return;
+        const delay = task && typeof task === 'object' ? pollIntervalFor(task) : CONFIG.pollInterval;
+        if (monitor.pollTimer) return;   // a poll chain is already scheduled
         monitor.pollTimer = setTimeout(() => {
             monitor.pollTimer = 0;
             if (!monitor.running || monitor.done) return;
             checkForkTask();
             scheduleNextPoll();
-        }, pollIntervalFor(task));
+        }, delay);
     }
 
     function stopForkMonitor() {
@@ -525,9 +655,34 @@
         monitor.scheduled = false;
     }
 
-    function startForkMonitor() {
+    // One deadline for whichever record is live: the formal task's 1h
+    // completion window, or the stage-A pending cleanup window. Re-checked
+    // against storage at fire time, never assumed from the arming moment.
+    function nextDeadline() {
         const task = ss.get(TASK_KEY);
-        if (!task || typeof task !== 'object') return;
+        if (task && typeof task === 'object' && typeof task.createdAt === 'number') {
+            return task.createdAt + CONFIG.taskTimeout;
+        }
+        const pending = readPending();
+        if (pending) return pending.armedAt + CONFIG.pendingTtl;
+        return 0;
+    }
+
+    function armExpiry() {
+        if (monitor.expiryTimer) { clearTimeout(monitor.expiryTimer); monitor.expiryTimer = 0; }
+        const deadline = nextDeadline();
+        if (!deadline) return;
+        monitor.expiryTimer = setTimeout(() => {
+            monitor.expiryTimer = 0;
+            checkForkTask();   // aborts a stale task / clears stale pending / promotes on landing
+            if (monitor.running && !monitor.done) {
+                armExpiry();
+                scheduleNextPoll();
+            }
+        }, Math.max(0, deadline - Date.now()) + 50);
+    }
+
+    function startWatch() {
         if (monitor.running) {
             scheduleForkCheck();
             return;
@@ -538,7 +693,7 @@
 
         // Primary: DOM mutations (works in hidden tabs; not subject to timer
         // throttling). Polling below is only a fallback for missed mutations
-        // and for the task expiry check.
+        // and for the expiry check.
         if (typeof MutationObserver === 'function' && document.documentElement) {
             try {
                 monitor.observer = new MutationObserver(scheduleForkCheck);
@@ -561,17 +716,21 @@
             monitor.listeners.push({ target: window, type: 'popstate', fn: onPageEvent });
         }
 
-        const remaining = Math.max(0, task.createdAt + CONFIG.taskTimeout - Date.now());
-        monitor.expiryTimer = setTimeout(() => {
-            const current = ss.get(TASK_KEY);
-            if (!current || typeof current.createdAt !== 'number' ||
-                Date.now() - current.createdAt >= CONFIG.taskTimeout) {
-                abortForkTask('Fork task timed out before a complete repository page appeared; task cleared.');
-            }
-        }, remaining + 50);
-
+        armExpiry();
         checkForkTask();
         if (monitor.running && !monitor.done) scheduleNextPoll();
+    }
+
+    // Start (or refresh) the watch. The same monitor serves both stages and
+    // picks its behaviour from storage on every check: no formal task yet
+    // means stage A (pending), a live task means the completion phase.
+    function startPendingWatch() {
+        if (readPending()) startWatch();
+    }
+
+    function startForkMonitor() {
+        const task = ss.get(TASK_KEY);
+        if (task && typeof task === 'object') startWatch();
     }
 
     function openActionsInBackground(task) {
@@ -625,16 +784,26 @@
         }, CONFIG.pageTimeout + CONFIG.verifyTimeout + 15000);
     }
 
-    // A tab that reloads while a fork task is still pending resumes watching.
-    // A tab that loads directly on a fork form page arms the URL-transition
-    // watch from page state even when no submit/click event was captured.
+    // A tab that reloads while a fork flow is still in progress resumes the
+    // matching watch: a fresh formal task continues phase 2; a fresh pending
+    // record continues stage A (and promotes immediately if this load already
+    // landed on the target URL). A tab that loads directly on a fork form page
+    // arms the URL-transition watch from page state even when no submit/click
+    // event was captured. Stale records are cleared, never carried forward.
     if (!(location.hash || '').startsWith(HASH_PREFIX)) {
-        const pending = ss.get(TASK_KEY);
-        if (pending && typeof pending === 'object') {
-            if (fresh(pending.createdAt)) startForkMonitor();
-            else ss.del(TASK_KEY);
+        const savedTask = ss.get(TASK_KEY);
+        const savedPending = readPending();
+        const now = Date.now();
+        if (savedTask && typeof savedTask === 'object' && typeof savedTask.createdAt === 'number' &&
+            now - savedTask.createdAt < CONFIG.taskTimeout) {
+            ss.del(PENDING_KEY);
+            startForkMonitor();
+        } else {
+            if (savedTask && typeof savedTask === 'object') ss.del(TASK_KEY);
+            if (savedPending && !freshPending(savedPending, now)) ss.del(PENDING_KEY);
+            armForkPageWatch();
+            startPendingWatch();
         }
-        armForkPageWatch();
     }
 
     // ---------------------------------------------------------------

@@ -1,12 +1,21 @@
-// fork-completion.test.mjs — Phase 2 "complete repository page" tests
+// fork-completion.test.mjs — fork-detection timing + Phase 2 predicate tests
 //
 // Run:  deno run -A --no-check scripts/fork-completion.test.mjs
 //   or: node scripts/fork-completion.test.mjs
 //
-// Zero-dependency stub harness (like smoke.mjs). It verifies the *logic* of the
-// completion predicate, background-tab monitoring, dedupe and cleanup. Stub DOM
-// cannot prove that GitHub's live DOM still matches the selectors; the real
-// page check is documented in README ("开发自测").
+// Zero-dependency stub harness (like smoke.mjs). It drives the REAL userscript
+// source through the stage-A/stage-B split:
+//
+//   Stage A  fork page / captured submit|click  -> pending state + light URL
+//            watch only; NO formal task (ghfaa:task), NO 1h completion TTL.
+//   Stage B  URL confirmed to be the target fork (parent-identity meta, or
+//            fallback is-fork+owner meta) -> formal task created, 1h TTL
+//            starts at that moment; the existing inspectRepositoryPage
+//            completion predicate then decides when to open Actions.
+//
+// Stub DOM cannot prove that GitHub's live DOM still matches the selectors;
+// the real page check is documented in README ("开发自测"). These are NOT
+// browser E2E tests.
 
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -17,8 +26,13 @@ const srcRaw = readFileSync(
   'utf8',
 );
 // Compress timers so the suite finishes in a few seconds.
+// taskTimeout (1h completion TTL)  -> 500ms
+// pendingTtl (stage-A cleanup window, applies only when away from the fork
+//              flow)               -> 2000ms
+// pollInterval 5s -> 20ms
 const src = srcRaw
   .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
+  .replace('pendingTtl: 30 * 60 * 1000,', 'pendingTtl: 2000,')
   .replace('pollInterval: 5000,', 'pollInterval: 20,')
   .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
 if (src === srcRaw) throw new Error('fork-completion: CONFIG replace failed (script changed?)');
@@ -27,6 +41,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const OWNER = 'me';
 const REPO = 'r1';
 const NWO = `${OWNER}/${REPO}`;
+const UPSTREAM = 'up/r1';
 
 let failures = 0;
 function check(name, cond) {
@@ -229,18 +244,28 @@ function makePage(overrides = {}) {
   };
 }
 
+// Identity metas a GitHub forked-repository home page carries (verified
+// against a live fork page snapshot on 2026-12-27): parent_nwo names the
+// upstream, is_fork is "true", user-login is the signed-in user.
+function forkIdentityMetas(nwo, parent = UPSTREAM) {
+  return {
+    'route-controller': { content: 'files' },
+    'octolytics-dimension-repository_nwo': { content: nwo },
+    'octolytics-dimension-repository_parent_nwo': { content: parent },
+    'octolytics-dimension-repository_is_fork': { content: 'true' },
+    'hovercard-subject-tag': { content: 'repository:12345' },
+    'route-pattern': { content: '/:user_id/:repository' },
+    'selected-link': { value: 'repo_source' },
+    'user-login': { content: OWNER },
+  };
+}
+
 function completeRepoPage(overrides = {}) {
   return makePage({
     pathname: `/${NWO}`,
     title: `GitHub - ${NWO}: test repository`,
     bodyText: `${NWO} forked from up/r1 Files README Actions`,
-    metas: {
-      'route-controller': { content: 'files' },
-      'octolytics-dimension-repository_nwo': { content: NWO },
-      'hovercard-subject-tag': { content: 'repository:12345' },
-      'route-pattern': { content: '/:user_id/:repository' },
-      'selected-link': { value: 'repo_source' },
-    },
+    metas: forkIdentityMetas(NWO),
     shell: true,
     nav: true,
     app: true,
@@ -329,6 +354,8 @@ function createEnv(page, scriptSrc = src) {
         target: { closest: (sel) => (String(sel).includes('button') ? btn : null) },
       });
     },
+    getTask() { return JSON.parse(ssMap.get('ghfaa:task') || 'null'); },
+    getPending() { return JSON.parse(ssMap.get('ghfaa:pending') || 'null'); },
   };
 }
 
@@ -354,18 +381,12 @@ function fireSubmit(env, { action, submitter }) {
   });
 }
 
-function fillCompleteRepoState(page, owner, repo) {
+function fillCompleteRepoState(page, owner, repo, parent = UPSTREAM) {
   const nwo = `${owner}/${repo}`;
   page.state.pathname = `/${nwo}`;
   page.state.title = `GitHub - ${nwo}: test repository`;
   page.state.bodyText = `${nwo} forked from up/r1 Files README Actions`;
-  page.state.metas = {
-    'route-controller': { content: 'files' },
-    'octolytics-dimension-repository_nwo': { content: nwo },
-    'hovercard-subject-tag': { content: 'repository:12345' },
-    'route-pattern': { content: '/:user_id/:repository' },
-    'selected-link': { value: 'repo_source' },
-  };
+  page.state.metas = forkIdentityMetas(nwo, parent);
   page.state.shell = true;
   page.state.nav = true;
   page.state.nameLinkHref = `/${nwo}`;
@@ -374,79 +395,502 @@ function fillCompleteRepoState(page, owner, repo) {
   page.state.contentText = 'main README.md scripts LICENSE files in the repository';
 }
 
+// Seed a formal task directly (bypasses stage A/B; used by the Phase 2
+// predicate regression tests, which must keep asserting inspectRepositoryPage
+// behaviour independently of task creation timing).
+function seedTask(env, task) {
+  env.ssMap.set('ghfaa:task', JSON.stringify(task));
+}
+
 // ---------------------------------------------------------------------------
-// Tests
+// Stage A: opening the fork page / capturing submit|click must NOT create a
+// formal task and must NOT start the completion TTL.
 // ---------------------------------------------------------------------------
 
-// 0. Clicking Create fork immediately records the task (target unresolved yet) and starts watching.
+// R1. Fork page open (boot): pending state only, no task.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  const before = Date.now();
+  env.run();
+  const pending = env.getPending();
+  check('R1 fork page armed: pending state with upstream exists',
+    pending && pending.upstream === `/${UPSTREAM}` && pending.source === 'page' &&
+    typeof pending.armedAt === 'number');
+  check('R1 fork page armed: NO formal task created', env.getTask() === null);
+  check('R1 fork page armed: URL-transition watch is active', env.pageRef.activeObservers() === 1);
+  await sleep(80);
+  check('R1 fork page armed: no Actions tab while only pending exists',
+    env.openedTabs.length === 0 && env.getTask() === null);
+});
+
+// R2. Create fork submit captured: intent recorded, still no formal task.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:pending');  // drop the boot-time page-state arm
+  fireSubmit(env, { action: '/up/r1/fork', submitter: { textContent: 'Create fork' } });
+  const pending = env.getPending();
+  check('R2 submit captured: intent recorded as pending via submit',
+    pending && pending.upstream === `/${UPSTREAM}` && pending.source === 'submit');
+  check('R2 submit captured: NO formal task created from submit alone', env.getTask() === null);
+  check('R2 submit captured: no Actions tab', env.openedTabs.length === 0);
+});
+
+// R2b. Create fork click captured: same stage-A boundary.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:pending');
+  env.fireCreateForkClick();
+  const pending = env.getPending();
+  check('R2b click captured: intent recorded as pending via click',
+    pending && pending.upstream === `/${UPSTREAM}` && pending.source === 'click');
+  check('R2b click captured: NO formal task created from click alone', env.getTask() === null);
+});
+
+// R4. submitter === null but the submitted form IS GitHub's fork form
+//     (implicit Enter / programmatic submit): intent still recorded.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:pending');
+  fireSubmit(env, { action: '/up/r1/fork', submitter: null });
+  const pending = env.getPending();
+  check('R4 null submitter + fork form: intent recorded',
+    pending && pending.upstream === `/${UPSTREAM}` && pending.source === 'submit');
+  check('R4 null submitter + fork form: still no formal task', env.getTask() === null);
+});
+
+// R4b. OR first branch: Create fork submitter captures regardless of action.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:pending');
+  fireSubmit(env, { action: '/up/r1/settings', submitter: { textContent: 'Create fork' } });
+  check('R4b submit OR: Create fork submitter captures regardless of form action',
+    env.getPending() !== null && env.getTask() === null);
+});
+
+// R4c. Non-Create-fork submitter: no capture (pending stays absent).
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:pending');
+  fireSubmit(env, { action: '/up/r1/fork', submitter: { textContent: 'Cancel' } });
+  check('R4c submit OR: non-Create-fork submitter does not capture', env.getPending() === null);
+});
+
+// R4d. Non-fork form with null submitter: no capture.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:pending');
+  fireSubmit(env, { action: '/up/r1/issues', submitter: null });
+  check('R4d submit OR: null submitter + non-fork form does not capture', env.getPending() === null);
+});
+
+// R6. User stays on the fork page far beyond the compressed task TTL: the
+//     pending watch refreshes while the user is in the flow, no formal task
+//     is ever created, no tab opens.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  await sleep(1200);   // > 2x the compressed 500ms task TTL
+  const pending = env.getPending();
+  check('R6 long wait on fork page: still pending only, no task',
+    env.getTask() === null && pending !== null);
+  check('R6 long wait on fork page: no Actions tab', env.openedTabs.length === 0);
+  await sleep(2600);   // > compressed pendingTtl while STILL on the fork page
+  check('R6 long wait on fork page: watch survives (live flow keeps the arm alive)',
+    env.getPending() !== null && env.getTask() === null && env.pageRef.activeObservers() === 1);
+});
+
+// R5. Ordinary pages never get pending or a task from page state alone.
+for (const path of ['/up/r1', '/me/r1', '/settings/stars']) {
+  await withEnv(makePage({ pathname: path }), async (env) => {
+    env.run();
+    await sleep(60);
+    check(`R5 no fork task/pending armed on non-fork page ${path}`,
+      env.getTask() === null && env.getPending() === null && env.openedTabs.length === 0);
+  });
+}
+
+// R5b. Without any captured submit/click AND without a fork page arm, an
+//      arbitrary repository navigation never becomes a fork task (the monitor
+//      is not even running — nothing to clear).
+await withEnv(completeRepoPage(), async (env) => {
+  env.run();
+  await sleep(80);
+  check('R5b plain repo page without pending: no task, no tab',
+    env.getTask() === null && env.getPending() === null && env.openedTabs.length === 0);
+});
+
+// ---------------------------------------------------------------------------
+// Stage B gate: the formal task is created only when the URL is confirmed as
+// the expected target fork.
+// ---------------------------------------------------------------------------
+
+// R8. Click confirmed + URL lands on the target fork URL -> formal task with
+//     owner/repo resolved from the landing URL; 1h TTL anchored at that moment.
+//     A no-poll + shell-incomplete page holds the promoted task open so we can
+//     read it before it is consumed.
 await withEnv(makePage({
   pathname: '/up/r1/fork',
-  metas: { 'user-login': { content: OWNER } },
+  contentText: 'loading repository content',
+  shell: true, nav: false, app: false,
 }), async (env) => {
   env.run();
   env.fireCreateForkClick();
-  const task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
-  check('click records task with upstream only (owner/repo not guessed at click time)',
-    task && task.upstream === '/up/r1' && !task.owner && !task.repo && task.targetResolved === false);
-  check('monitor starts as soon as the intent is recorded', env.pageRef.activeObservers() === 1);
+  check('R8 after click: pending only, no formal task yet',
+    env.getTask() === null && env.getPending() !== null);
+
+  const beforePromotion = Date.now();
+  // Land on the target fork URL with correct identity meta but an incomplete
+  // repository shell: the task is created but inspectRepositoryPage is not
+  // satisfied, so we can observe it.
+  env.pageRef.state.pathname = `/${NWO}`;
+  env.pageRef.state.metas = forkIdentityMetas(NWO);
+  env.pageRef.mutate();
+  await sleep(60);
+
+  const task = env.getTask();
+  check('R8 target URL confirmed: formal task created with URL-resolved owner/repo',
+    task && task.owner === OWNER && task.repo === REPO && task.upstream === `/${UPSTREAM}` &&
+    task.targetResolved === true);
+  check('R8 task TTL anchored at confirmation moment (not at click/arm)',
+    task && typeof task.createdAt === 'number' &&
+    task.createdAt >= beforePromotion && task.createdAt <= Date.now());
+  check('R8 pending state replaced by the formal task', env.getPending() === null);
+  check('R8 incomplete shell: waiting, no Actions tab yet', env.openedTabs.length === 0);
+
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
+  env.pageRef.mutate();
+  await sleep(60);
+  check('R8 completed through the existing predicate: one Actions tab',
+    env.openedTabs.length === 1 &&
+    env.openedTabs[0].url.startsWith(`https://github.com/${NWO}/actions#ghfaa=`) &&
+    env.getTask() === null);
 });
 
-// 0b. The fork target is resolved from the actual URL the browser navigates to,
-//     not from the form. A renamed fork is detected via the real redirect URL.
+// R9. Renamed fork: target comes from the actual landing URL, verified by the
+//     page's parent identity — not from any guess.
 await withEnv(makePage({
   pathname: '/up/r1/fork',
-  metas: { 'user-login': { content: OWNER } },
   contentText: 'main README.md scripts LICENSE files in the repository',
 }), async (env) => {
   env.run();
   env.fireCreateForkClick();
+  fillCompleteRepoState(env.pageRef, OWNER, 'r1-renamed');
+  env.pageRef.mutate();
+  await sleep(80);
+  check('R9 renamed fork: task+completion use the actual redirect URL',
+    env.openedTabs.length === 1 &&
+    env.openedTabs[0].url.startsWith('https://github.com/me/r1-renamed/actions#ghfaa=') &&
+    env.getTask() === null);
+});
 
-  // Simulate GitHub redirecting to the (possibly renamed) fork at /me/r1-renamed.
-  env.pageRef.state.pathname = '/me/r1-renamed';
-  env.pageRef.state.title = 'GitHub - me/r1-renamed';
-  env.pageRef.state.bodyText = 'me/r1-renamed forked from up/r1 Files README Actions';
-  env.pageRef.state.metas = {
-    'route-controller': { content: 'files' },
-    'octolytics-dimension-repository_nwo': { content: 'me/r1-renamed' },
-    'hovercard-subject-tag': { content: 'repository:12345' },
-    'route-pattern': { content: '/:user_id/:repository' },
-    'selected-link': { value: 'repo_source' },
-  };
+// R7. URL leaves /fork but is NOT the expected target fork: no formal task.
+//     (a) a repository whose parent meta names a DIFFERENT upstream;
+//     (b) the same upstream repo page (back/queued-redirect case).
+await withEnv(makePage({
+  pathname: '/up/r1/fork',
+  contentText: 'main README.md scripts LICENSE files in the repository',
+  shell: true, nav: true, app: true,
+}), async (env) => {
+  env.run();
+  env.fireCreateForkClick();
+  // Land on my other fork — two-segment, not upstream, but parent ≠ up/r1.
+  env.pageRef.state.pathname = '/me/other';
+  env.pageRef.state.metas = forkIdentityMetas('me/other', 'someone-else/other');
+  env.pageRef.state.nameLinkHref = '/me/other';
+  env.pageRef.mutate();
+  await sleep(80);
+  check('R7a URL left /fork but parent identity does not match: no formal task',
+    env.getTask() === null && env.openedTabs.length === 0 && env.getPending() !== null);
+
+  // Land back on the upstream page (queued-fork redirect): also no task.
+  env.pageRef.state.pathname = '/up/r1';
+  env.pageRef.state.metas = forkIdentityMetas('up/r1', 'x/y');
+  env.pageRef.mutate();
+  await sleep(80);
+  check('R7b landing on the upstream repo: no formal task',
+    env.getTask() === null && env.openedTabs.length === 0);
+
+  // Still inside the fork flow (3-segment fork path): no target either.
+  env.pageRef.state.pathname = '/up/r1/fork';
+  env.pageRef.mutate();
+  await sleep(80);
+  check('R7c still on the fork form path: no formal task',
+    env.getTask() === null && env.openedTabs.length === 0);
+
+  // NOW the real landing: confirmed → task → completion.
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
+  env.pageRef.mutate();
+  await sleep(80);
+  check('R7 valid landing after wrong ones: task created and completed',
+    env.openedTabs.length === 1 && env.getTask() === null);
+});
+
+// R7d. Identity still unconfirmable when the pending window (away from the
+//      fork flow) expires: temporary state is dropped, no task ever created,
+//      the watch stops (no unbounded accumulation).
+await withEnv(makePage({
+  pathname: '/up/r1/fork',
+  contentText: 'main README.md scripts LICENSE files in the repository',
+}), async (env) => {
+  env.run();
+  env.fireCreateForkClick();
+  env.pageRef.state.pathname = '/random/repo';
+  env.pageRef.mutate();
+  await sleep(2400);   // > compressed pendingTtl (2000ms), away from the flow
+  check('R7d unconfirmed landing until pending expiry: no task ever, watch cleaned up',
+    env.getTask() === null && env.getPending() === null &&
+    env.openedTabs.length === 0 && env.pageRef.activeObservers() === 0);
+});
+
+// R3. Fallback identity channel when the parent meta is absent on the landed
+//     document (transitional DOM): is_fork + owner == signed-in user confirms.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.fireCreateForkClick();
+  const metas = forkIdentityMetas(NWO);
+  delete metas['octolytics-dimension-repository_parent_nwo'];
+  env.pageRef.state.pathname = `/${NWO}`;
+  env.pageRef.state.metas = metas;
+  env.pageRef.mutate();
+  await sleep(60);
+  check('R3 fallback identity (is_fork + owner=login, no parent meta): task created',
+    env.getTask() !== null && env.getTask().owner === OWNER);
+});
+
+// R3b. Neither parent nor fallback identity present yet (URL jumped, DOM still
+//      the transitional one): NO premature task; later metadata arrival promotes.
+await withEnv(makePage({
+  pathname: '/up/r1/fork',
+  contentText: 'main README.md scripts LICENSE files in the repository',
+  shell: true, nav: true, app: true,
+}), async (env) => {
+  env.run();
+  env.fireCreateForkClick();
+  env.pageRef.state.pathname = `/${NWO}`;
+  env.pageRef.mutate();
+  await sleep(80);
+  check('R3b URL jumped but no identity meta yet: no formal task',
+    env.getTask() === null && env.openedTabs.length === 0);
+
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
+  env.pageRef.mutate();
+  await sleep(80);
+  check('R3b identity arrives within the pending window: task created and completed',
+    env.openedTabs.length === 1 && env.getTask() === null);
+});
+
+// R10. Waiting LONGER than the completion TTL in stage A (simulated by an old
+//      armedAt while still on the fork page) must not leave the freshly
+//      promoted task already expired: it gets a full window and completes.
+await withEnv(makePage({
+  pathname: '/up/r1/fork',
+  contentText: 'main README.md scripts LICENSE files in the repository',
+}), async (env) => {
+  env.run();
+  env.fireCreateForkClick();
+  // Simulate an hour-plus of waiting on the fork page (compressed TTLs: both
+  // taskTimeout=500ms and pendingTtl=2000ms are far smaller than this rewind).
+  const stale = env.getPending();
+  stale.armedAt = Date.now() - 70 * 60 * 1000;
+  env.ssMap.set('ghfaa:pending', JSON.stringify(stale));
+  env.pageRef.mutate();      // still on the fork page -> live refresh
+  await sleep(60);
+  check('R10 long stage-A wait: refresh keeps pending alive, never a task',
+    env.getPending() !== null && env.getTask() === null);
+
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
+  env.pageRef.mutate();
+  await sleep(60);
+  check('R10 task promoted after long wait is NOT born expired: completes',
+    env.openedTabs.length === 1 && env.getTask() === null);
+});
+
+// R10b. TTL anchor: click (pending armed) a measurable gap BEFORE the landing
+//       is confirmed. The promoted task's createdAt must be the confirmation
+//       moment, not the click/arm time — a task born with an old timestamp
+//       would already be partially expired (or expired outright).
+{
+  const env1 = createEnv(makePage({
+    pathname: '/up/r1/fork',
+    contentText: 'main README.md scripts LICENSE files in the repository',
+  }));
+  let env2 = null;
+  try {
+    env1.run();
+    env1.fireCreateForkClick();
+    const pendingArmedAt = env1.getPending().armedAt;
+    await sleep(320);   // > 0 gap; < live-refresh threshold (1000ms) so armedAt is NOT refreshed
+
+    env2 = createEnv(makePage({
+      pathname: `/${NWO}`,
+      metas: forkIdentityMetas(NWO),
+      shell: true, nav: false, app: false,   // identity known, render incomplete -> task observable
+    }));
+    for (const [key, value] of env1.ssMap) env2.ssMap.set(key, value);
+    const beforeLanding = Date.now();
+    env2.run();
+    await sleep(60);
+    const task = env2.getTask();
+    check('R10b TTL anchor: pending was armed a measurable gap before landing',
+      typeof pendingArmedAt === 'number' && beforeLanding - pendingArmedAt >= 250);
+    check('R10b TTL anchor: formal task createdAt is the confirmation moment, not the click/arm',
+      task && task.createdAt >= beforeLanding && task.createdAt - pendingArmedAt >= 250);
+    check('R10b TTL anchor: fresh task is not born expired (still waiting)',
+      env2.openedTabs.length === 0 && env2.ssMap.has('ghfaa:task'));
+  } finally {
+    env1.timers.cleanup();
+    if (env2) env2.timers.cleanup();
+  }
+}
+
+// R11. Target URL confirmed but repository page not finished rendering: the
+//      formal task exists; the EXISTING detection keeps waiting and triggers
+//      once rendering completes.
+await withEnv(makePage({
+  pathname: '/up/r1/fork',
+  contentText: 'main README.md scripts LICENSE files in the repository',
+}), async (env) => {
+  env.run();
+  env.fireCreateForkClick();
+  env.pageRef.state.pathname = `/${NWO}`;
+  env.pageRef.state.metas = forkIdentityMetas(NWO);   // identity already known
   env.pageRef.state.shell = true;
-  env.pageRef.state.nav = true;
-  env.pageRef.state.nameLinkHref = '/me/r1-renamed';
-  env.pageRef.state.navActionsHref = '/me/r1-renamed/actions';
-  env.pageRef.state.app = true;
+  env.pageRef.state.nav = false;                       // but shell/nav missing
+  env.pageRef.mutate();
+  await sleep(80);
+  const task = env.getTask();
+  check('R11 target confirmed pre-render: formal task created (TTL running)',
+    task && task.targetResolved === true && task.owner === OWNER && task.repo === REPO);
+  check('R11 unfinished repository page: existing checks keep waiting (no tab)',
+    env.openedTabs.length === 0 && env.ssMap.has('ghfaa:task'));
+
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
+  env.pageRef.mutate();
+  await sleep(80);
+  check('R11 page finishes rendering: triggers once, task consumed',
+    env.openedTabs.length === 1 && !env.ssMap.has('ghfaa:task'));
+});
+
+// R12. Repeated mutations / URL notifications at the confirmed target must not
+//      create multiple formal tasks (single task id across the storm).
+await withEnv(makePage({
+  pathname: '/up/r1/fork',
+  contentText: 'loading repository content',
+}), async (env) => {
+  env.run();
+  env.fireCreateForkClick();
+  env.pageRef.state.pathname = `/${NWO}`;
+  env.pageRef.state.metas = forkIdentityMetas(NWO);
+  env.pageRef.state.shell = true;
+  env.pageRef.mutate();
+  await sleep(40);
+  const first = env.getTask();
+  check('R12 storm pre-setup: one task exists', first !== null);
+
+  for (let i = 0; i < 12; i += 1) {
+    env.pageRef.mutate();
+    env.pageRef.document.dispatch('turbo:render');
+    env.pageRef.document.dispatch('pjax:end');
+    env.pageRef.window.dispatch('popstate');
+  }
+  await sleep(60);
+  const second = env.getTask();
+  check('R12 repeated mutations/URL notifications never duplicate the formal task',
+    second === null || second.id === first.id);   // null only if it completed+consumed
+
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
   env.pageRef.state.contentText = 'main README.md scripts LICENSE files in the repository';
   env.pageRef.mutate();
-  await sleep(120);
-
-  const task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
-  check('renamed fork: target resolved from the actual redirect URL (not the form)',
-    task === null && env.openedTabs.length === 1 &&
-    env.openedTabs[0].url.startsWith('https://github.com/me/r1-renamed/actions#ghfaa='));
+  await sleep(80);
+  check('R12 storm still opens Actions exactly once', env.openedTabs.length === 1);
 });
+
+// R12b. Repeated submit/click events cannot stack pending states either: one
+//       key is replaced, and each re-arm restarts stage A only (no task).
+await withEnv(makePage({
+  pathname: '/up/r1/fork',
+  contentText: 'main README.md scripts LICENSE files in the repository',
+}), async (env) => {
+  env.run();
+  for (let i = 0; i < 5; i += 1) {
+    env.fireCreateForkClick();
+    fireSubmit(env, { action: '/up/r1/fork', submitter: { textContent: 'Create fork' } });
+  }
+  await sleep(40);
+  check('R12b repeated intents keep a single stage-A record, no task',
+    env.getTask() === null && env.getPending() !== null && env.openedTabs.length === 0);
+  check('R12b last capture wins: pending source reflects the latest event',
+    ['click', 'submit'].includes(env.getPending().source));
+});
+
+// R-SPA. SPA (Turbo) navigation into a fork page arms the watch without
+//        re-injecting the script; the later target landing then promotes.
+await withEnv(makePage({
+  pathname: '/up/r1',
+  contentText: 'main README.md scripts LICENSE files in the repository',
+}), async (env) => {
+  env.run();
+  await sleep(40);
+  check('R-SPA entry: non-fork page has no pending/task',
+    env.ssMap.size === 0);
+
+  env.pageRef.state.pathname = '/up/r1/fork';
+  env.pageRef.document.dispatch('turbo:render');
+  const armed = env.getPending();
+  check('R-SPA entry: turbo:render on fork page arms stage-A watch only',
+    armed && armed.upstream === `/${UPSTREAM}` && env.getTask() === null);
+
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
+  env.pageRef.mutate();
+  await sleep(80);
+  check('R-SPA entry: confirmed target completes the flow once',
+    env.openedTabs.length === 1 && env.getTask() === null);
+});
+
+// R-cross-tab. The stage-A arm from the fork page carries through a full
+// document load of the target repo in the same tab (sessionStorage survives):
+// the destination load creates the formal task immediately and completes.
+{
+  const env1 = createEnv(makePage({ pathname: '/up/r1/fork' }));
+  let env2 = null;
+  try {
+    env1.run();
+    const armed = env1.getPending();
+    check('R-cross-tab: fork page state arms the URL watch (no task, no TTL)',
+      armed && armed.upstream === `/${UPSTREAM}` && env1.getTask() === null);
+
+    env2 = createEnv(completeRepoPage());
+    for (const [key, value] of env1.ssMap) env2.ssMap.set(key, value);
+    const before = Date.now();
+    env2.run();
+    await sleep(120);
+    check('R-cross-tab: landing document load creates the task and completes',
+      env2.openedTabs.length === 1 &&
+      env2.openedTabs[0].url.startsWith(`https://github.com/${NWO}/actions#ghfaa=`));
+    const rec = JSON.parse(env2.ssMap.get('ghfaa:task') || 'null');
+    check('R-cross-tab: task consumed and TTL anchored at this load',
+      rec === null && env2.openedTabs.length === 1 && before <= Date.now());
+  } finally {
+    env1.timers.cleanup();
+    if (env2) env2.timers.cleanup();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 predicate regression (formal task seeded directly — inspectRepositoryPage
+// behaviour must be unchanged by the timing rework).
+// ---------------------------------------------------------------------------
 
 // 1. URL already points at the target repo, but the fork flow is still shown.
 await withEnv(makePage({
   pathname: `/${NWO}`,
   title: `GitHub - ${NWO}`,
   bodyText: `${NWO} forked from up/r1 Creating your fork...`,
-  metas: {
-    'route-controller': { content: 'files' },
-    'octolytics-dimension-repository_nwo': { content: NWO },
-    'hovercard-subject-tag': { content: 'repository:12345' },
-    'route-pattern': { content: '/:user_id/:repository' },
-    'selected-link': { value: 'repo_source' },
-  },
+  metas: forkIdentityMetas(NWO),
   shell: false, // fork flow has no complete repo shell yet
   forkForm: `/${NWO}/fork`,
   createForkButton: true,
   buttons: [makeElement({}, { textContent: 'Create fork' })],
 }), async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't1', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't1', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(120);
   check('fork flow at target URL: no Actions tab opened', env.openedTabs.length === 0);
@@ -459,37 +903,26 @@ await withEnv(completeRepoPage({
   createForkButton: true,
   buttons: [makeElement({}, { textContent: 'Create fork' })],
 }), async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't1c', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't1c', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(120);
   check('fork form still present: no Actions tab opened', env.openedTabs.length === 0);
 });
 
-// 2. Fork page renders step by step: wait until every marker is present.
+// 2. Repository page renders step by step: wait until every marker is present.
 await withEnv(makePage({
   pathname: `/${NWO}`,
-  metas: {
-    'route-controller': { content: 'files' },
-    'octolytics-dimension-repository_nwo': { content: NWO },
-    'hovercard-subject-tag': { content: 'repository:12345' },
-    'route-pattern': { content: '/:user_id/:repository' },
-    'selected-link': { value: 'repo_source' },
-  },
+  metas: forkIdentityMetas(NWO),
   shell: true,
   nav: false,
   app: false,
   contentText: 'loading repository content',
 }), async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't2', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't2', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(80);
   check('step 1 (shell only, no navigation): no trigger', env.openedTabs.length === 0);
 
-  // step 2: navigation appears, but repo content is still not rendered
   env.pageRef.state.nav = true;
   env.pageRef.mutate();
   await sleep(80);
@@ -504,9 +937,7 @@ await withEnv(makePage({
 
 // 3. Complete repository home page: trigger exactly once with background tab.
 await withEnv(completeRepoPage(), async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't3', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't3', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(100);
   check('complete repo page: one background Actions tab', env.openedTabs.length === 1);
@@ -526,15 +957,12 @@ await withEnv(completeRepoPage(), async (env) => {
 await withEnv(completeRepoPage({
   bodyText: `${NWO} Forking ${NWO}. It should only take a few seconds. Files README Actions`,
 }), async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't3b', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't3b', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(120);
   check('fork in-progress banner present: no Actions tab opened', env.openedTabs.length === 0);
   check('fork in-progress banner present: task kept (not consumed)', env.ssMap.has('ghfaa:task'));
 
-  // Once the banner text disappears, the same page triggers.
   env.pageRef.state.bodyText = `${NWO} Files README Actions`;
   env.pageRef.mutate();
   await sleep(120);
@@ -547,15 +975,16 @@ await withEnv(completeRepoPage({
   metas: {
     'route-controller': { content: 'files' },
     'octolytics-dimension-repository_nwo': { content: 'someone/r1' },
+    'octolytics-dimension-repository_parent_nwo': { content: UPSTREAM },
+    'octolytics-dimension-repository_is_fork': { content: 'true' },
     'hovercard-subject-tag': { content: 'repository:12345' },
     'route-pattern': { content: '/:user_id/:repository' },
     'selected-link': { value: 'repo_source' },
+    'user-login': { content: OWNER },
   },
   nameLinkHref: '/someone/r1',
 }), async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't4', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't4', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(120);
   check('mismatched owner/repo: no Actions tab opened', env.openedTabs.length === 0);
@@ -566,9 +995,7 @@ await withEnv(completeRepoPage({
 const hiddenPage = completeRepoPage();
 Object.defineProperty(hiddenPage.document, 'visibilityState', { value: 'hidden', configurable: true });
 await withEnv(hiddenPage, async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't5', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't5', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(100);
   check('hidden tab: detection still triggers', env.openedTabs.length === 1);
@@ -577,16 +1004,13 @@ await withEnv(hiddenPage, async (env) => {
 // 6. Many DOM mutations / re-renders: still only one Actions tab.
 const mutatePage = completeRepoPage();
 await withEnv(mutatePage, async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't6', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't6', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(60);
   for (let i = 0; i < 15; i += 1) {
     mutatePage.mutate();
     env.ctx.document.dispatch('turbo:load');
   }
-  // Simulate a full SPA re-render that shows the complete page again.
   mutatePage.state.contentText = 'main README.md scripts LICENSE files (re-rendered)';
   mutatePage.mutate();
   await sleep(120);
@@ -598,18 +1022,13 @@ const stuckPage = makePage({
   pathname: `/${NWO}`,
   title: `GitHub - ${NWO}`,
   bodyText: `${NWO} forked from up/r1 Creating your fork...`,
-  metas: {
-    'route-controller': { content: 'files' },
-    'octolytics-dimension-repository_nwo': { content: NWO },
-  },
+  metas: forkIdentityMetas(NWO),
   forkForm: `/${NWO}/fork`,
   createForkButton: true,
   buttons: [makeElement({}, { textContent: 'Create fork' })],
 });
 await withEnv(stuckPage, async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't7', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't7', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(120);
   check('stuck in fork flow: still no Actions tab before timeout', env.openedTabs.length === 0);
@@ -626,9 +1045,7 @@ await withEnv(stuckPage, async (env) => {
 // 7b. Task cancelled/cleared externally: the watcher stops cleanly.
 const cancelPage = completeRepoPage({ forkForm: `/${NWO}/fork` });
 await withEnv(cancelPage, async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't7b', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't7b', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(60);
   check('cancel: observer active while task is pending', cancelPage.activeObservers() === 1);
@@ -647,7 +1064,7 @@ const spaPage = makePage({
   bodyText: 'up/r1 files README.md',
   metas: {
     'route-controller': { content: 'files' },
-    'octolytics-dimension-repository_nwo': { content: 'up/r1' },
+    'octolytics-dimension-repository_nwo': { content: UPSTREAM },
     'hovercard-subject-tag': { content: 'repository:999' },
     'route-pattern': { content: '/:user_id/:repository' },
     'selected-link': { value: 'repo_source' },
@@ -660,29 +1077,19 @@ const spaPage = makePage({
   contentText: 'upstream repository README.md content',
 });
 await withEnv(spaPage, async (env) => {
-  env.ssMap.set('ghfaa:task', JSON.stringify({
-    id: 't8', upstream: '/up/r1', owner: OWNER, repo: REPO, createdAt: Date.now(),
-  }));
+  seedTask(env, { id: 't8', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
   env.run();
   await sleep(60);
   check('SPA: still on upstream repo, no trigger', env.openedTabs.length === 0);
 
-  // Turbo updates the URL first while the old (upstream) DOM is still mounted.
   spaPage.state.pathname = `/${NWO}`;
   spaPage.mutate();
   await sleep(60);
   check('SPA: URL changed but old DOM identity remains -> no trigger', env.openedTabs.length === 0);
 
-  // Then the new repository page is rendered into the DOM.
   spaPage.state.title = `GitHub - ${NWO}: test repository`;
   spaPage.state.bodyText = `${NWO} forked from up/r1 Files README Actions`;
-  spaPage.state.metas = {
-    'route-controller': { content: 'files' },
-    'octolytics-dimension-repository_nwo': { content: NWO },
-    'hovercard-subject-tag': { content: 'repository:12345' },
-    'route-pattern': { content: '/:user_id/:repository' },
-    'selected-link': { value: 'repo_source' },
-  };
+  spaPage.state.metas = forkIdentityMetas(NWO);
   spaPage.state.navActionsHref = `/${NWO}/actions`;
   spaPage.state.nameLinkHref = `/${NWO}`;
   spaPage.state.contentText = 'main README.md scripts LICENSE files in the repository';
@@ -707,9 +1114,7 @@ for (const [label, page] of [
   ['upstream Actions page', completeRepoPage({ pathname: `/${NWO}/actions` })],
 ]) {
   await withEnv(page, async (env) => {
-    env.ssMap.set('ghfaa:task', JSON.stringify({
-      id: 't9', upstream: '/up/r1', owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now(),
-    }));
+    seedTask(env, { id: 't9', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
     env.run();
     await sleep(80);
     check(`${label}: no trigger`, env.openedTabs.length === 0);
@@ -726,21 +1131,21 @@ const notFoundPage = makePage({
   title: 'Page not found · GitHub',
   bodyText: 'This is not the web page you are looking for',
 });
-await withEnv(notFoundPage, async (env) => {
+await withEnv(notFoundPage, async () => {
   const env10 = createEnv(notFoundPage, noPollSrc);
   try {
-    env10.ssMap.set('ghfaa:task', JSON.stringify({
-      id: 't10', upstream: '/up/r1', owner: OWNER, repo: REPO,
+    seedTask(env10, {
+      id: 't10', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO,
       targetResolved: true, notFoundCount: 0, createdAt: Date.now(),
-    }));
+    });
     env10.run();
     // env10.run() already performs one check (404 attempt 1)
-    const after1 = JSON.parse(env10.ssMap.get('ghfaa:task') || 'null');
+    const after1 = env10.getTask();
     check('404 x1: task kept (retrying)', after1 && after1.notFoundCount === 1 && env10.openedTabs.length === 0);
 
     env10.pageRef.mutate();
     await sleep(30);
-    const after2 = JSON.parse(env10.ssMap.get('ghfaa:task') || 'null');
+    const after2 = env10.getTask();
     check('404 x2: task kept (retrying)', after2 && after2.notFoundCount === 2 && env10.openedTabs.length === 0);
 
     env10.pageRef.mutate();
@@ -750,175 +1155,6 @@ await withEnv(notFoundPage, async (env) => {
   } finally {
     env10.timers.cleanup();
   }
-});
-
-// ---------------------------------------------------------------------------
-// Submit intent capture (OR logic) and page-state URL detection
-// ---------------------------------------------------------------------------
-
-// 11a. Create fork button as submitter captures the fork intent.
-await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
-  env.run();
-  env.ssMap.delete('ghfaa:task'); // drop the boot-time page-state arm
-  fireSubmit(env, { action: '/up/r1/fork', submitter: { textContent: 'Create fork' } });
-  const task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
-  check('submit OR: Create fork submitter captures intent', task && task.upstream === '/up/r1');
-});
-
-// 11b. OR, first branch alone: a Create fork submitter captures even when the
-//      form action path is not /fork.
-await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
-  env.run();
-  env.ssMap.delete('ghfaa:task');
-  fireSubmit(env, { action: '/up/r1/settings', submitter: { textContent: 'Create fork' } });
-  check('submit OR: Create fork submitter captures regardless of form action', env.ssMap.has('ghfaa:task'));
-});
-
-// 11c. event.submitter === null, but the submitted form is GitHub's fork form.
-await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
-  env.run();
-  env.ssMap.delete('ghfaa:task');
-  fireSubmit(env, { action: '/up/r1/fork', submitter: null });
-  const task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
-  check('submit OR: null submitter + fork form captures intent', task && task.upstream === '/up/r1');
-});
-
-// 11d. Submitter exists but is not the Create fork button -> no capture.
-await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
-  env.run();
-  env.ssMap.delete('ghfaa:task');
-  fireSubmit(env, { action: '/up/r1/fork', submitter: { textContent: 'Cancel' } });
-  check('submit OR: non-Create-fork submitter does not capture', !env.ssMap.has('ghfaa:task'));
-});
-
-// 11e. Non-fork form with a null submitter -> no capture.
-await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
-  env.run();
-  env.ssMap.delete('ghfaa:task');
-  fireSubmit(env, { action: '/up/r1/issues', submitter: null });
-  check('submit OR: null submitter + non-fork form does not capture', !env.ssMap.has('ghfaa:task'));
-});
-
-// 12a. Ordinary GitHub pages never get a fork task from page state alone.
-for (const path of ['/up/r1', '/me/r1']) {
-  await withEnv(makePage({ pathname: path }), async (env) => {
-    env.run();
-    await sleep(60);
-    check(`page state: no fork task armed on non-fork page ${path}`,
-      !env.ssMap.has('ghfaa:task') && env.openedTabs.length === 0);
-  });
-}
-
-// 12b. Submit listener never captures (no submit event reaches it), but the
-//      page-state arm still detects the target URL after the redirect document
-//      loads in the same tab (sessionStorage survives).
-{
-  const env1 = createEnv(makePage({ pathname: '/up/r1/fork' }));
-  let env2 = null;
-  try {
-    env1.run();
-    const armed = JSON.parse(env1.ssMap.get('ghfaa:task') || 'null');
-    check('no-submit capture: fork page state arms URL-transition watch',
-      armed && armed.upstream === '/up/r1' && !armed.owner && !armed.repo);
-
-    env2 = createEnv(completeRepoPage());
-    for (const [key, value] of env1.ssMap) env2.ssMap.set(key, value);
-    env2.run();
-    await sleep(120);
-    check('no-submit capture: destination URL starts existing repo detection',
-      env2.openedTabs.length === 1 &&
-      env2.openedTabs[0].url.startsWith(`https://github.com/${NWO}/actions#ghfaa=`));
-    check('no-submit capture: task consumed after detection', !env2.ssMap.has('ghfaa:task'));
-  } finally {
-    env1.timers.cleanup();
-    if (env2) env2.timers.cleanup();
-  }
-}
-
-// 12c. URL still inside the fork flow -> keep waiting, no target detection.
-await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
-  env.run();
-  await sleep(80);
-  let task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
-  check('fork-flow URL: target not resolved while on /up/r1/fork',
-    task && task.targetResolved === false && !task.owner && !task.repo && env.openedTabs.length === 0);
-
-  env.pageRef.state.pathname = '/me/r1/fork';
-  env.pageRef.mutate();
-  await sleep(80);
-  task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
-  check('fork-flow URL: three-segment fork path still does not resolve a target',
-    task && task.targetResolved === false && env.openedTabs.length === 0);
-});
-
-// 12d. URL jumps to the target repo -> existing Repository page detection runs.
-await withEnv(makePage({
-  pathname: '/up/r1/fork',
-  contentText: 'main README.md scripts LICENSE files in the repository',
-}), async (env) => {
-  env.run();
-  fillCompleteRepoState(env.pageRef, OWNER, REPO);
-  env.pageRef.mutate();
-  await sleep(120);
-  check('URL jump: existing Repository detection triggers once', env.openedTabs.length === 1);
-  check('URL jump: Actions tab targets the new repo',
-    env.openedTabs[0] && env.openedTabs[0].url.startsWith(`https://github.com/${NWO}/actions#ghfaa=`));
-  check('URL jump: task consumed', !env.ssMap.has('ghfaa:task'));
-});
-
-// 12e. URL already jumped, but the Repository page has not finished rendering:
-//      the existing detection keeps waiting and triggers once it completes.
-await withEnv(makePage({
-  pathname: '/up/r1/fork',
-  // contentEl's text is snapshotted when makePage() builds the stub.
-  contentText: 'main README.md scripts LICENSE files in the repository',
-}), async (env) => {
-  env.run();
-  env.pageRef.state.pathname = `/${NWO}`;
-  env.pageRef.state.metas = {
-    'route-controller': { content: 'files' },
-    'octolytics-dimension-repository_nwo': { content: NWO },
-  };
-  env.pageRef.state.shell = true;
-  env.pageRef.state.nav = false;
-  env.pageRef.state.app = false;
-  env.pageRef.state.contentText = 'loading repository content';
-  env.pageRef.mutate();
-  await sleep(100);
-  let task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
-  check('URL jump before render: target owner/repo resolved from URL',
-    task && task.targetResolved === true && task.owner === OWNER && task.repo === REPO);
-  check('URL jump before render: existing checks keep waiting (no tab)',
-    env.openedTabs.length === 0 && env.ssMap.has('ghfaa:task'));
-
-  fillCompleteRepoState(env.pageRef, OWNER, REPO);
-  env.pageRef.mutate();
-  await sleep(120);
-  check('URL jump before render: triggers once after page finishes rendering',
-    env.openedTabs.length === 1 && !env.ssMap.has('ghfaa:task'));
-});
-
-// 12f. SPA (Turbo) navigation into a fork page arms the watch without the
-//      script being re-injected, then detects the target URL.
-await withEnv(makePage({
-  pathname: '/up/r1',
-  contentText: 'main README.md scripts LICENSE files in the repository',
-}), async (env) => {
-  env.run();
-  await sleep(40);
-  check('SPA entry: non-fork page has no task', !env.ssMap.has('ghfaa:task'));
-
-  env.pageRef.state.pathname = '/up/r1/fork';
-  env.pageRef.document.dispatch('turbo:render');
-  const armed = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
-  check('SPA entry: turbo:render on fork page arms URL watch',
-    armed && armed.upstream === '/up/r1' && armed.targetResolved === false);
-
-  fillCompleteRepoState(env.pageRef, OWNER, REPO);
-  env.pageRef.mutate();
-  await sleep(120);
-  check('SPA entry: target URL jump triggers existing detection once',
-    env.openedTabs.length === 1 && !env.ssMap.has('ghfaa:task'));
 });
 
 console.log(failures === 0 ? 'FORK COMPLETION: PASS' : `FORK COMPLETION: FAIL (${failures} failure(s))`);

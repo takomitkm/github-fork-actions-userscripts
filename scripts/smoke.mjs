@@ -3,8 +3,9 @@
 // Run:  deno run -A --no-check scripts/smoke.mjs
 //
 // Not a browser test: DOM / extension APIs are stubbed. It drives the three
-// phases through realistic sequences (intent -> redirect -> background
-// Actions page) and checks the guards that prevent false triggers.
+// phases through realistic sequences (stage-A intent -> stage-B target-URL
+// confirmation -> background Actions page) and checks the guards that prevent
+// false triggers and premature TTL start.
 
 // deno-lint-ignore-file
 
@@ -16,7 +17,8 @@ const srcRaw = readFileSync(
 );
 // Compress the timers so the harness finishes in seconds.
 const src = srcRaw
-  .replace('pageTimeout: 90 * 1000,', 'pageTimeout: 3000,')
+  .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
+  .replace('pendingTtl: 30 * 60 * 1000,', 'pendingTtl: 4000,')
   .replace('pollInterval: 5000,', 'pollInterval: 20,')
   .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
 if (src === srcRaw) throw new Error('smoke: CONFIG replace failed (script changed?)');
@@ -34,11 +36,13 @@ const openedTabs = [];
 const listeners = {};
 let btns = [];
 
-const metaEl = { getAttribute: () => 'me' };
-
 // Repository identity used by the complete-repo-page stub below.
 let repoOwner = 'me';
 let repoName = 'r1';
+// The upstream the current page claims to be forked of (octolytics parent).
+// Driven per scenario so confirmForkLanding can be shown both accepting and
+// rejecting a landing.
+let parentNwo = 'up/r1';
 
 Object.defineProperty(globalThis, 'location', {
   value: {
@@ -53,11 +57,13 @@ Object.defineProperty(globalThis, 'location', {
 
 // A full repo page needs route/identity meta, repo shell, nav with an Actions
 // entry, and a rendered react-app. The stub only models the selectors the
-// userscript actually queries (see inspectRepositoryPage).
+// userscript actually queries (see inspectRepositoryPage / confirmForkLanding).
 function metaAttrs(name) {
   switch (name) {
     case 'user-login': return { content: repoOwner };
     case 'octolytics-dimension-repository_nwo': return { content: `${repoOwner}/${repoName}` };
+    case 'octolytics-dimension-repository_parent_nwo': return { content: parentNwo };
+    case 'octolytics-dimension-repository_is_fork': return { content: 'true' };
     case 'hovercard-subject-tag': return { content: 'repository:12345' };
     case 'route-pattern': return { content: '/:user_id/:repository' };
     case 'route-controller': return { content: 'files' };
@@ -168,35 +174,60 @@ function fireCreateForkClick() {
 // ---- boot (Phase 1 + 2; hash empty so Phase 3 stays dormant) ----
 (0, eval)(src);
 
-// A. intent recording on the fork page
+// A. the fork page itself arms only stage A: no formal task, no 1h TTL
+const armed = JSON.parse(ssMap.get('ghfaa:pending'));
+check('fork page arms stage-A pending state only (upstream; no owner/repo guess)',
+  armed && armed.upstream === '/up/r1' && armed.source === 'page');
+check('opening the fork page creates NO formal task', !ssMap.has('ghfaa:task'));
+
+// A2. intent recording on the fork page: still stage A only
 path = '/up/r1/fork';
 fireCreateForkClick();
-const task = JSON.parse(ssMap.get('ghfaa:task'));
-check('intent recorded (upstream only; target not guessed)',
-  task && task.upstream === '/up/r1' && !task.owner && !task.repo && task.targetResolved === false);
-check('intent captures upstream repo', task && task.upstream === '/up/r1');
+const pending = JSON.parse(ssMap.get('ghfaa:pending'));
+check('click records intent as stage-A pending (upstream only)',
+  pending && pending.upstream === '/up/r1' && pending.source === 'click');
+check('click alone still creates NO formal task', !ssMap.has('ghfaa:task'));
 
 // B. non-trigger guards
 path = '/up/r1';
 bodyText = 'anything';
 await sleep(150);
-check('no trigger while still on the upstream repo page', openedTabs.length === 0);
+check('no trigger while still on the upstream repo page', openedTabs.length === 0 && !ssMap.has('ghfaa:task'));
 
 path = '/me/r1';
 bodyText = 'Forking me/r1. It should only take a few seconds.';
 await sleep(150);
+check('banner gate: formal task created at the confirmed landing', ssMap.has('ghfaa:task'));
 check('no trigger while the fork in-progress banner is still shown', openedTabs.length === 0);
 
-// C. stale task is discarded (task TTL is 1h)
-ssMap.set('ghfaa:task', JSON.stringify({ ...task, createdAt: Date.now() - 61 * 60 * 1000 }));
+// B2. wrong identity landing: URL left /fork but is not a fork of up/r1
+ssMap.delete('ghfaa:task');
+ssMap.set('ghfaa:pending', JSON.stringify({ upstream: '/up/r1', source: 'click', armedAt: Date.now() }));
+parentNwo = 'someone-else/other';   // the landed repo claims a different parent
+path = '/me/other';
+bodyText = 'me/other some other repository';
+await sleep(150);
+check('unrelated repo landing: no formal task from a bare URL change', !ssMap.has('ghfaa:task'));
+check('unrelated repo landing: no Actions tab', openedTabs.length === 0);
+
+// C. stale formal task is discarded (task TTL is 1h from creation)
+ssMap.set('ghfaa:task', JSON.stringify({
+  id: 'x', upstream: '/up/r1', owner: 'me', repo: 'r1',
+  targetResolved: true, notFoundCount: 0, createdAt: Date.now() - 61 * 60 * 1000,
+}));
 await sleep(150);
 check('stale task is discarded', !ssMap.has('ghfaa:task') && openedTabs.length === 0);
 
-// D. the real redirect triggers exactly one background tab
+// D. the real redirect triggers exactly one background tab; the TTL starts
+//    at the landing, after a long stage-A wait
+parentNwo = 'up/r1';
+repoOwner = 'me';
+repoName = 'r1';
 path = '/up/r1/fork';
 fireCreateForkClick();
 bodyText = 'r1 forked from up/r1 star 0';
 path = '/me/r1';
+bodyText = 'r1 forked from up/r1 star 0 Files README';
 await sleep(300);
 check('background tab opened exactly once', openedTabs.length === 1);
 check('opens the fork Actions page',
