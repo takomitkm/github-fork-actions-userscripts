@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GitHub - Auto Enable Actions After Fork
 // @namespace    https://github.com/takomitkm
-// @version      3.4.0
-// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (the 1-hour window starts only once the browser has actually landed on the target repository URL), opens its Actions page in a background tab (active:false), auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
+// @version      3.5.0
+// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (the 1-hour window starts only once the browser has actually landed on the target repository URL), opens its Actions page in a background tab (active:false), then confirms the Actions-enabled state with a parallel double probe — REST GET /repos/{owner}/{repo}/actions/permissions over the current browser session OR-combined with the Actions page itself — and otherwise auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
 // @author       takomitkm
 // @match        https://github.com/*
 // @exclude      https://github.com/settings/*
@@ -12,6 +12,9 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
+// @grant        GM_xmlhttpRequest
+// @connect      api.github.com
 // @icon         https://github.githubassets.com/favicons/favicon.svg
 // @license      Apache-2.0
 // @homepageURL  https://github.com/takomitkm/github-fork-actions-userscripts
@@ -74,6 +77,28 @@
  *            button (located by label text or the Primer tooltip-host
  *            pattern), verifies the banner disappears, reports the result
  *            through GM storage, and gets closed by the opener tab.
+ *            On every poll tick it also runs an Actions-enabled double probe
+ *            with OR logic: (a) API probe — GET
+ *            /repos/{owner}/{repo}/actions/permissions over the current
+ *            browser session via GM_xmlhttpRequest (no PAT; 2xx enabled===true
+ *            -> enabled, 2xx enabled===false -> disabled, 401/403/404/timeout/
+ *            parse errors -> unknown; verified 2026-12-27: api.github.com is
+ *            CSP/CORS-reachable from github.com pages, but GitHub's _gh_sess
+ *            cookie is host-only to github.com, so today the endpoint answers
+ *            401 even for public repos — the probe degrades to unknown, which
+ *            the OR logic absorbs); (b) page probe — the banner evidence
+ *            itself, reusing the existing detection (banner text present ->
+ *            disabled; settled + calm without banner -> enabled; transitional
+ *            states -> unknown; absence of the banner alone is NEVER enabled).
+ *            If either probe confirms enabled, the attempt finishes at once;
+ *            one probe's disabled/unknown can never override the other's
+ *            enabled. Only when both say disabled does the enable-button flow
+ *            run. Probes are parallel (the DOM loop never awaits the API
+ *            request), one API request is in flight at a time, and results
+ *            arriving after termination are dropped — nothing is recreated,
+ *            no listener/poller/timer survives a finished attempt (the opener
+ *            tab tears its poller, value-change listener and watchdog down
+ *            the same way when the attempt record settles).
  *
  * Storage layout:
  *   sessionStorage "ghfaa:pending"  — stage-A fork intent + URL watch state (dies with the tab)
@@ -116,6 +141,7 @@
         ],
         maxNotFound: 3,               // abort after this many consecutive 404 checks on the target repo
         maxReloads: 2,                // reloads allowed when the Actions page 404s
+        apiProbeTimeout: 8000,        // per-request cap for the Actions-enabled API probe
     };
 
     const TASK_KEY = 'ghfaa:task';
@@ -760,25 +786,46 @@
 
         const closeTab = () => { try { tab.close(); } catch { /* ignore */ } };
         let poller = 0;
-        const stopPolling = () => clearInterval(poller);
+        let listenerId = 0;
+        let watchdog = 0;
+        let stopped = false;
+        const stopPolling = () => { if (poller) { clearInterval(poller); poller = 0; } };
+        // Idempotent teardown: every channel (value-change listener, poller,
+        // watchdog) is removed exactly once, whichever finishes first. After
+        // stopAll, no late attempt update can schedule anything again.
+        const stopAll = () => {
+            if (stopped) return;
+            stopped = true;
+            stopPolling();
+            if (listenerId && typeof GM_removeValueChangeListener === 'function') {
+                try { GM_removeValueChangeListener(listenerId); } catch { /* ignore */ }
+                listenerId = 0;
+            }
+            if (watchdog) { clearTimeout(watchdog); watchdog = 0; }
+        };
 
         const checkFinished = () => {
+            if (stopped) return;
             const rec = readAttempts()[attemptId];
             if (rec && (rec.status === 'done' || rec.status === 'failed')) {
                 log('Background task finished:', rec.status, rec.note || '');
-                stopPolling();
+                stopAll();
                 setTimeout(closeTab, 1500);
             }
         };
-        GM_addValueChangeListener(ATTEMPTS_KEY, checkFinished);
+        try {
+            listenerId = GM_addValueChangeListener(ATTEMPTS_KEY, checkFinished) || 0;
+        } catch { listenerId = 0; }
         poller = setInterval(checkFinished, 2000);
 
         // Hard watchdog: the background tab must never linger forever.
-        setTimeout(() => {
+        watchdog = setTimeout(() => {
+            watchdog = 0;
+            if (stopped) return;
             const rec = readAttempts()[attemptId];
             if (!rec || rec.status === 'opening') {
                 writeAttempt(attemptId, { status: 'failed', note: 'watchdog timeout' });
-                stopPolling();
+                stopAll();
                 closeTab();
             }
         }, CONFIG.pageTimeout + CONFIG.verifyTimeout + 15000);
@@ -810,7 +857,112 @@
     // Phase 3: the background tab on the fork's Actions page.
     // Entry is gated by the attempt id in the URL hash, so only the tab
     // opened for this attempt acts, and only on the right repository.
+    //
+    // On top of the original authorization flow the tab confirms the
+    // Actions-enabled state with two probes fired in parallel on every poll
+    // tick, combined with OR logic (enabled wins immediately; only two
+    // reliable "disabled" reads keep the flow waiting; anything else is
+    // "unknown" and never lets one probe's false override the other's true):
+    //   API probe  — GET /repos/{owner}/{repo}/actions/permissions using the
+    //                current browser session (GM_xmlhttpRequest first so the
+    //                manager sends cookies without any PAT, fetch as
+    //                fallback; 2xx enabled===true -> enabled, 2xx
+    //                enabled===false -> disabled; 401/403/404/network error/
+    //                timeout/JSON parse failure/anything else -> unknown).
+    //   Page probe — the EXISTING Actions-page detection: banner text
+    //                present -> disabled; fully rendered page that stayed
+    //                calm for 8s without the banner -> enabled; anything
+    //                transitional (404, still rendering, DOM read failure)
+    //                -> unknown. Absence of the banner alone is never
+    //                treated as enabled.
+    // When the combination is enabled, the attempt finishes at once and the
+    // tab closes; the API request is never awaited by the DOM loop, only one
+    // API request is in flight at a time, and any result that arrives after
+    // the attempt terminated (finish, reload handoff, or timeout) is dropped.
     // ---------------------------------------------------------------
+
+    // Actions-enabled API probe. Resolves to 'enabled' | 'disabled' |
+    // 'unknown'; never rejects. Measured 2026-12-27: api.github.com is
+    // reachable from a github.com page (CSP connect-src allows it and CORS
+    // returns Access-Control-Allow-Origin: *), but the endpoint requires
+    // authentication (401 even for public repos), GitHub's _gh_sess cookie is
+    // host-only to github.com (never sent to api.github.com), and a plain
+    // credentialed fetch is blocked anyway (wildcard ACAO without
+    // Allow-Credentials). A fine-grained PAT also returns 403 for this
+    // endpoint. So today the probe normally resolves 'unknown' — by design,
+    // which the OR combination absorbs (the page probe remains the primary
+    // signal); it returns 'enabled'/'disabled' whenever the session
+    // (manager-delivered cookies) or GitHub's cookie scoping does allow a
+    // successful read.
+    function probeActionsApi(repoNwo) {
+        const url = `https://api.github.com/repos/${repoNwo}/actions/permissions`;
+        const classify = (status, bodyText) => {
+            if (!(typeof status === 'number' && status >= 200 && status < 300)) return 'unknown';
+            let data = null;
+            try { data = JSON.parse(bodyText || ''); } catch { return 'unknown'; }
+            if (!data || typeof data !== 'object') return 'unknown';
+            if (data.enabled === true) return 'enabled';
+            if (data.enabled === false) return 'disabled';
+            return 'unknown';   // 2xx without a strict boolean `enabled`
+        };
+        return new Promise((resolve) => {
+            let settled = false;
+            let guard = 0;
+            const finish = (verdict) => {
+                if (settled) return;
+                settled = true;
+                if (guard) clearTimeout(guard);
+                resolve(verdict);
+            };
+            // Safety net for managers that ignore `timeout` / never call back:
+            // an unanswered probe must resolve unknown, and must never pile up.
+            guard = setTimeout(() => finish('unknown'), CONFIG.apiProbeTimeout + 2000);
+            if (typeof GM_xmlhttpRequest === 'function') {
+                try {
+                    GM_xmlhttpRequest({
+                        method: 'GET',
+                        url,
+                        headers: { Accept: 'application/vnd.github+json' },
+                        anonymous: false,    // send cookies (default; documented opt-out is true) — current browser session, no PAT
+                        timeout: CONFIG.apiProbeTimeout,
+                        onload: (res) => finish(classify(res && res.status, res && res.responseText)),
+                        onerror: () => finish('unknown'),
+                        ontimeout: () => finish('unknown'),
+                    });
+                    return;
+                } catch { /* fall through to fetch */ }
+            }
+            if (typeof fetch === 'function') {
+                let controller = null;
+                try { controller = typeof AbortController === 'function' ? new AbortController() : null; }
+                catch { controller = null; }
+                const timer = controller
+                    ? setTimeout(() => { try { controller.abort(); } catch { /* ignore */ } }, CONFIG.apiProbeTimeout)
+                    : 0;
+                fetch(url, {
+                    method: 'GET',
+                    headers: { Accept: 'application/vnd.github+json' },
+                    credentials: 'include',
+                    signal: controller ? controller.signal : undefined,
+                })
+                    .then((res) => res.text().then((bodyText) => finish(classify(res && res.status, bodyText))))
+                    .catch(() => finish('unknown'))
+                    .finally(() => { if (timer) clearTimeout(timer); });
+                return;
+            }
+            finish('unknown');
+        });
+    }
+
+    // OR combination of the two Actions-enabled probes:
+    //   any 'enabled'   -> 'enabled'  (one probe's false never overrides the other's true)
+    //   both 'disabled' -> 'disabled'
+    //   anything else   -> 'unknown'
+    const combineProbeVerdicts = (apiVerdict, pageVerdict) => {
+        if (apiVerdict === 'enabled' || pageVerdict === 'enabled') return 'enabled';
+        if (apiVerdict === 'disabled' && pageVerdict === 'disabled') return 'disabled';
+        return 'unknown';
+    };
 
     function findEnableButton(root) {
         const candidates = root.querySelectorAll(
@@ -837,7 +989,16 @@
     if ((location.hash || '').startsWith(HASH_PREFIX)) {
         const attemptId = location.hash.slice(HASH_PREFIX.length);
 
+        // First terminal verdict wins: finish() is idempotent, and the
+        // `terminated` / `disposed` flags below make every late result
+        // (API response, verify-loop tick, timer) a no-op. disposed covers
+        // the reload handoff, where the attempt stays open but this script
+        // instance stops acting on it.
+        let terminated = false;
+        let disposed = false;
         const finish = (status, note, closeDelay) => {
+            if (terminated) return;
+            terminated = true;
             writeAttempt(attemptId, { status, note });
             log(status, note || '');
             // deno-lint-ignore no-window no-window-prefix
@@ -848,6 +1009,7 @@
             const rec = readAttempts()[attemptId];
             if (!rec || rec.status !== 'opening' || !freshAttempt(rec.t)) {
                 log('No matching pending attempt for this tab; nothing to do.');
+                disposed = true;
                 return;
             }
             const expected = `/${rec.repo}/actions`;
@@ -861,8 +1023,37 @@
             let calmTicks = 0;
             let lastLen = -1;
 
-            while (Date.now() < deadline) {
+            // Latest verdicts of the two probes. The page verdict is refreshed
+            // on every tick below; the API verdict is refreshed asynchronously
+            // and never awaited by the DOM loop (so a slow API request can
+            // never delay the page detection or the enable-button flow).
+            let pageVerdict = 'unknown';
+            let apiVerdict = 'unknown';
+            let apiInFlight = false;
+            const fireApiProbe = () => {
+                if (terminated || disposed || apiInFlight) return;   // no duplicate request while one is in flight
+                apiInFlight = true;
+                probeActionsApi(rec.repo)
+                    .then((verdict) => {
+                        apiInFlight = false;
+                        if (terminated || disposed) return;   // late result after termination: drop
+                        apiVerdict = verdict;
+                        // OR combination: any probe 'enabled' ends the attempt at
+                        // once; 'disabled' / 'unknown' from the API never
+                        // overrides a page 'enabled' (that would already have
+                        // terminated) and never blocks the enable-button flow.
+                        if (combineProbeVerdicts(apiVerdict, pageVerdict) === 'enabled') {
+                            finish('done', 'actions enabled (API probe)', 2500);
+                        }
+                    })
+                    .catch(() => { apiInFlight = false; });
+            };
+
+            while (!terminated && !disposed && Date.now() < deadline) {
+                fireApiProbe();
+
                 await sleep(CONFIG.pollInterval);
+                if (terminated || disposed) return;
 
                 // If this tab navigated somewhere else, stop touching buttons.
                 const here = location.pathname.replace(/\/+$/, '');
@@ -871,7 +1062,17 @@
                     return;
                 }
 
-                const text = normalize(document.body && document.body.innerText);
+                // Page probe evidence; a DOM read failure only degrades the
+                // page probe to unknown — it must never break the API probe.
+                let text = '';
+                let rendered = false;
+                let pageTitle = '';
+                try {
+                    text = normalize(document.body && document.body.innerText);
+                    pageTitle = document.title || '';
+                    rendered = document.readyState === 'complete' && text.length > 200;
+                } catch { text = ''; rendered = false; pageTitle = ''; }
+
                 // Page content still changing (turbo render, polling): the
                 // "settled, no banner" conclusion must wait for real calm.
                 if (Math.abs(text.length - lastLen) > 3) {
@@ -880,11 +1081,15 @@
                 }
 
                 // Fork may still be materializing: retry the page a few times.
-                if (text.includes(CONFIG.notFoundText) || /^Page not found/i.test(document.title || '')) {
+                // A 404 is an inconclusive page probe ('unknown'), not "disabled".
+                if (text.includes(CONFIG.notFoundText) || /^Page not found/i.test(pageTitle)) {
+                    calmTicks = 0;
+                    pageVerdict = 'unknown';
                     const reloads = Number(ss.get(reloadKey) || 0);
                     if (reloads < CONFIG.maxReloads) {
                         ss.set(reloadKey, reloads + 1);
                         log('Actions page not ready (404); reloading in 3s.');
+                        disposed = true;   // hand the attempt to the reloaded document
                         setTimeout(() => location.reload(), 3000);
                         return;
                     }
@@ -892,19 +1097,51 @@
                     return;
                 }
 
+                // Page probe verdict, reusing the existing detection logic:
+                //   banner text present                     -> 'disabled'
+                //   fully rendered + 16 calm ticks, no banner -> 'enabled'
+                //   anything else (still loading / churn)   -> 'unknown'
+                // Absence of the banner alone is NEVER 'enabled'.
                 if (text.includes(CONFIG.warningText)) {
                     calmTicks = 0;
-                    const button = findEnableButton(document);
+                    pageVerdict = 'disabled';
+                } else if (rendered) {
+                    calmTicks += 1;
+                    pageVerdict = calmTicks >= 16 ? 'enabled' : 'unknown'; // 16 * 500ms = 8s without banner
+                } else {
+                    pageVerdict = 'unknown';
+                }
+
+                // OR combination: any probe 'enabled' terminates immediately;
+                // only both 'disabled' means "still disabled" (run the existing
+                // authorization flow); every other combination is 'unknown'.
+                const combined = combineProbeVerdicts(apiVerdict, pageVerdict);
+                if (combined === 'enabled') {
+                    finish('done',
+                        pageVerdict === 'enabled'
+                            ? 'no disabled-workflow banner (already enabled or no workflows)'
+                            : 'actions enabled (API probe)',
+                        2500);
+                    return;
+                }
+
+                if (pageVerdict === 'disabled') {
+                    let button = null;
+                    try { button = findEnableButton(document); } catch { button = null; }
                     if (!button) continue;
 
                     log('Found the official enable button; clicking it.');
                     button.click();
 
                     const verifyDeadline = Date.now() + CONFIG.verifyTimeout;
-                    while (Date.now() < verifyDeadline) {
+                    while (!terminated && !disposed && Date.now() < verifyDeadline) {
+                        fireApiProbe();
                         await sleep(CONFIG.pollInterval);
-                        const now = normalize(document.body && document.body.innerText);
-                        if (!now.includes(CONFIG.warningText)) {
+                        if (terminated || disposed) return;
+                        let nowText = null;
+                        try { nowText = normalize(document.body && document.body.innerText); }
+                        catch { nowText = null; }   // DOM read failure: page probe unknown, keep verifying
+                        if (nowText !== null && !nowText.includes(CONFIG.warningText)) {
                             finish('done', 'workflows enabled', 2500);
                             return;
                         }
@@ -912,21 +1149,9 @@
                     finish('failed', 'enable button clicked, but the warning never went away', 4000);
                     return;
                 }
-
-                // No banner and no 404: give the SPA time to render, then treat
-                // "settled page without banner" as already-enabled/no-workflows.
-                const rendered = document.readyState === 'complete' &&
-                    text.length > 200;
-                if (rendered) {
-                    calmTicks += 1;
-                    if (calmTicks >= 16) { // 16 * 500ms = 8s without any banner
-                        finish('done', 'no disabled-workflow banner (already enabled or no workflows)', 2500);
-                        return;
-                    }
-                }
             }
 
-            finish('failed', 'timed out waiting for the authorization UI', 3000);
+            if (!terminated && !disposed) finish('failed', 'timed out waiting for the authorization UI', 3000);
         })().catch((error) => {
             log('Unexpected error:', error);
             finish('failed', `unexpected error: ${error && error.message}`, 3000);
