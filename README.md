@@ -63,7 +63,7 @@ fork 出来的仓库默认禁用 workflows（页面上是
 
 ### 隐私
 
-无任何网络请求、不上传任何数据；所有状态只存在本机的 sessionStorage / GM 存储里。
+脚本运行期间不会通过 XHR、fetch 等方式主动向第三方服务器上传用户数据。Fork 任务状态保存在本地 `sessionStorage`，跨标签页的尝试状态保存在 Tampermonkey GM 存储中。脚本会通过页面导航访问 GitHub 仓库及 Actions 页面，这是功能正常运行所需的网络活动。脚本配置了 `@updateURL` 和 `@downloadURL`；用户脚本管理器可能据此访问 GitHub 检查或下载脚本更新，这是管理器的更新行为，不是脚本运行逻辑。
 
 ### 手动测试清单
 
