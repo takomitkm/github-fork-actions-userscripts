@@ -341,6 +341,39 @@ async function withEnv(page, fn) {
   }
 }
 
+function makeForm(env, action) {
+  const form = Object.create(env.ctx.HTMLFormElement.prototype);
+  form.getAttribute = (name) => (name === 'action' ? action : null);
+  return form;
+}
+
+function fireSubmit(env, { action, submitter }) {
+  env.pageRef.document.dispatch('submit', {
+    target: makeForm(env, action),
+    submitter,
+  });
+}
+
+function fillCompleteRepoState(page, owner, repo) {
+  const nwo = `${owner}/${repo}`;
+  page.state.pathname = `/${nwo}`;
+  page.state.title = `GitHub - ${nwo}: test repository`;
+  page.state.bodyText = `${nwo} forked from up/r1 Files README Actions`;
+  page.state.metas = {
+    'route-controller': { content: 'files' },
+    'octolytics-dimension-repository_nwo': { content: nwo },
+    'hovercard-subject-tag': { content: 'repository:12345' },
+    'route-pattern': { content: '/:user_id/:repository' },
+    'selected-link': { value: 'repo_source' },
+  };
+  page.state.shell = true;
+  page.state.nav = true;
+  page.state.nameLinkHref = `/${nwo}`;
+  page.state.navActionsHref = `/${nwo}/actions`;
+  page.state.app = true;
+  page.state.contentText = 'main README.md scripts LICENSE files in the repository';
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -717,6 +750,175 @@ await withEnv(notFoundPage, async (env) => {
   } finally {
     env10.timers.cleanup();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Submit intent capture (OR logic) and page-state URL detection
+// ---------------------------------------------------------------------------
+
+// 11a. Create fork button as submitter captures the fork intent.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:task'); // drop the boot-time page-state arm
+  fireSubmit(env, { action: '/up/r1/fork', submitter: { textContent: 'Create fork' } });
+  const task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
+  check('submit OR: Create fork submitter captures intent', task && task.upstream === '/up/r1');
+});
+
+// 11b. OR, first branch alone: a Create fork submitter captures even when the
+//      form action path is not /fork.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:task');
+  fireSubmit(env, { action: '/up/r1/settings', submitter: { textContent: 'Create fork' } });
+  check('submit OR: Create fork submitter captures regardless of form action', env.ssMap.has('ghfaa:task'));
+});
+
+// 11c. event.submitter === null, but the submitted form is GitHub's fork form.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:task');
+  fireSubmit(env, { action: '/up/r1/fork', submitter: null });
+  const task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
+  check('submit OR: null submitter + fork form captures intent', task && task.upstream === '/up/r1');
+});
+
+// 11d. Submitter exists but is not the Create fork button -> no capture.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:task');
+  fireSubmit(env, { action: '/up/r1/fork', submitter: { textContent: 'Cancel' } });
+  check('submit OR: non-Create-fork submitter does not capture', !env.ssMap.has('ghfaa:task'));
+});
+
+// 11e. Non-fork form with a null submitter -> no capture.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.ssMap.delete('ghfaa:task');
+  fireSubmit(env, { action: '/up/r1/issues', submitter: null });
+  check('submit OR: null submitter + non-fork form does not capture', !env.ssMap.has('ghfaa:task'));
+});
+
+// 12a. Ordinary GitHub pages never get a fork task from page state alone.
+for (const path of ['/up/r1', '/me/r1']) {
+  await withEnv(makePage({ pathname: path }), async (env) => {
+    env.run();
+    await sleep(60);
+    check(`page state: no fork task armed on non-fork page ${path}`,
+      !env.ssMap.has('ghfaa:task') && env.openedTabs.length === 0);
+  });
+}
+
+// 12b. Submit listener never captures (no submit event reaches it), but the
+//      page-state arm still detects the target URL after the redirect document
+//      loads in the same tab (sessionStorage survives).
+{
+  const env1 = createEnv(makePage({ pathname: '/up/r1/fork' }));
+  let env2 = null;
+  try {
+    env1.run();
+    const armed = JSON.parse(env1.ssMap.get('ghfaa:task') || 'null');
+    check('no-submit capture: fork page state arms URL-transition watch',
+      armed && armed.upstream === '/up/r1' && !armed.owner && !armed.repo);
+
+    env2 = createEnv(completeRepoPage());
+    for (const [key, value] of env1.ssMap) env2.ssMap.set(key, value);
+    env2.run();
+    await sleep(120);
+    check('no-submit capture: destination URL starts existing repo detection',
+      env2.openedTabs.length === 1 &&
+      env2.openedTabs[0].url.startsWith(`https://github.com/${NWO}/actions#ghfaa=`));
+    check('no-submit capture: task consumed after detection', !env2.ssMap.has('ghfaa:task'));
+  } finally {
+    env1.timers.cleanup();
+    if (env2) env2.timers.cleanup();
+  }
+}
+
+// 12c. URL still inside the fork flow -> keep waiting, no target detection.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  await sleep(80);
+  let task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
+  check('fork-flow URL: target not resolved while on /up/r1/fork',
+    task && task.targetResolved === false && !task.owner && !task.repo && env.openedTabs.length === 0);
+
+  env.pageRef.state.pathname = '/me/r1/fork';
+  env.pageRef.mutate();
+  await sleep(80);
+  task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
+  check('fork-flow URL: three-segment fork path still does not resolve a target',
+    task && task.targetResolved === false && env.openedTabs.length === 0);
+});
+
+// 12d. URL jumps to the target repo -> existing Repository page detection runs.
+await withEnv(makePage({
+  pathname: '/up/r1/fork',
+  contentText: 'main README.md scripts LICENSE files in the repository',
+}), async (env) => {
+  env.run();
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
+  env.pageRef.mutate();
+  await sleep(120);
+  check('URL jump: existing Repository detection triggers once', env.openedTabs.length === 1);
+  check('URL jump: Actions tab targets the new repo',
+    env.openedTabs[0] && env.openedTabs[0].url.startsWith(`https://github.com/${NWO}/actions#ghfaa=`));
+  check('URL jump: task consumed', !env.ssMap.has('ghfaa:task'));
+});
+
+// 12e. URL already jumped, but the Repository page has not finished rendering:
+//      the existing detection keeps waiting and triggers once it completes.
+await withEnv(makePage({
+  pathname: '/up/r1/fork',
+  // contentEl's text is snapshotted when makePage() builds the stub.
+  contentText: 'main README.md scripts LICENSE files in the repository',
+}), async (env) => {
+  env.run();
+  env.pageRef.state.pathname = `/${NWO}`;
+  env.pageRef.state.metas = {
+    'route-controller': { content: 'files' },
+    'octolytics-dimension-repository_nwo': { content: NWO },
+  };
+  env.pageRef.state.shell = true;
+  env.pageRef.state.nav = false;
+  env.pageRef.state.app = false;
+  env.pageRef.state.contentText = 'loading repository content';
+  env.pageRef.mutate();
+  await sleep(100);
+  let task = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
+  check('URL jump before render: target owner/repo resolved from URL',
+    task && task.targetResolved === true && task.owner === OWNER && task.repo === REPO);
+  check('URL jump before render: existing checks keep waiting (no tab)',
+    env.openedTabs.length === 0 && env.ssMap.has('ghfaa:task'));
+
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
+  env.pageRef.mutate();
+  await sleep(120);
+  check('URL jump before render: triggers once after page finishes rendering',
+    env.openedTabs.length === 1 && !env.ssMap.has('ghfaa:task'));
+});
+
+// 12f. SPA (Turbo) navigation into a fork page arms the watch without the
+//      script being re-injected, then detects the target URL.
+await withEnv(makePage({
+  pathname: '/up/r1',
+  contentText: 'main README.md scripts LICENSE files in the repository',
+}), async (env) => {
+  env.run();
+  await sleep(40);
+  check('SPA entry: non-fork page has no task', !env.ssMap.has('ghfaa:task'));
+
+  env.pageRef.state.pathname = '/up/r1/fork';
+  env.pageRef.document.dispatch('turbo:render');
+  const armed = JSON.parse(env.ssMap.get('ghfaa:task') || 'null');
+  check('SPA entry: turbo:render on fork page arms URL watch',
+    armed && armed.upstream === '/up/r1' && armed.targetResolved === false);
+
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
+  env.pageRef.mutate();
+  await sleep(120);
+  check('SPA entry: target URL jump triggers existing detection once',
+    env.openedTabs.length === 1 && !env.ssMap.has('ghfaa:task'));
 });
 
 console.log(failures === 0 ? 'FORK COMPLETION: PASS' : `FORK COMPLETION: FAIL (${failures} failure(s))`);

@@ -234,4 +234,5 @@ check('background tab gets closed', winClosed === true || tabClosed === true);
 
 console.log(failures === 0 ? 'SMOKE: PASS' : `SMOKE: FAIL (${failures} failure(s))`);
 // The script under test leaves setInterval pollers alive by design — exit explicitly.
-Deno.exit(failures ? 1 : 0);
+if (typeof Deno !== 'undefined') Deno.exit(failures ? 1 : 0);
+else process.exit(failures ? 1 : 0);

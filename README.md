@@ -16,7 +16,7 @@ Click the <a href="https://raw.githubusercontent.com/takomitkm/github-fork-actio
 
 本仓库是唯一维护入口，问题反馈：<a href="https://github.com/takomitkm/github-fork-actions-userscripts/issues" target="_blank">takomitkm/github-fork-actions-userscripts/issues</a>
 
-## [auto-enable-actions-after-fork.user.js](auto-enable-actions-after-fork.user.js) · v3.3.0
+## [auto-enable-actions-after-fork.user.js](auto-enable-actions-after-fork.user.js) · v3.3.1
 
 点击 **Create fork** 之后，自动等新 fork **真正创建完成**，再在**后台标签页**（`active:false`）里打开它的 Actions 页面，自动点击 GitHub 官方的
 **“I understand my workflows, go ahead and enable them”** 授权按钮，完成后自动关闭后台标签页。
@@ -36,13 +36,13 @@ fork 出来的仓库默认禁用 workflows（页面上是
 
 | 阶段 | 触发页 | 做什么 |
 |---|---|---|
-| **1 记录意图** | `/{owner}/{repo}/fork` | 在 capture 阶段监听表单 `submit` + 按钮点击（按按钮文本 `Create fork` 匹配，**不依赖会变的 CSS class**，如 `span.prc-Button-Label-*`；submit 路径还会核对 submitter 按钮文本，排除「已有 fork」表单）。只记录，不拦截；此时**只存上游 `/{owner}/{repo}` 与点击时间，不猜 fork 目标**（owner 下拉框、repo 名称字段都不采信）。 |
+| **1 记录意图** | `/{owner}/{repo}/fork` | 在 capture 阶段监听表单 `submit` + 按钮点击（按按钮文本 `Create fork` 匹配，**不依赖会变的 CSS class**，如 `span.prc-Button-Label-*`）。`submit` 用 OR 判断：`event.submitter` 存在时必须是 `Create fork` 按钮；`event.submitter === null` 时核对提交的 form 是 GitHub 的 fork 表单（action 为 `/{owner}/{repo}/fork`），不因缺少 submitter 拒绝捕获，同时排除「已有 fork」表单。**停留在 fork 页本身也会按页面状态启动 URL 跳转监听**（含 Turbo/pjax SPA 进入 fork 页），所以即使 submit/click 都没捕获，跳转到新仓库 URL 后仍会启动阶段 2。只记录，不拦截；此时**只存上游 `/{owner}/{repo}` 与记录时间，不猜 fork 目标**（owner 下拉框、repo 名称字段都不采信）。 |
 | **2 等仓库存在** | 点击后浏览器实际跳转到的 URL | fork 目标由**浏览器实际跳转到的两段路径**决定（第一个非上游的 `/{owner}/{repo}`），支持重命名/组织 fork。MutationObserver 驱动快速路径，兜底轮询 **起步 5s**，随等待时长梯度降频到 10s / 20s / 30s / 60s，1 小时超时中止；目标仓库连续 3 次 404 也中止。仅当页面是完整的仓库主页（route meta + 仓库 shell + 导航 + 已渲染内容、身份 meta 与解析出的 owner/repo 一致）、fork 表单 / 进度片段已消失、**且页面上不再出现 "Forking ... It should only take a few seconds." 的进行中提示**（双重验证）才触发；任务**立即消费**防止 SPA 重渲染重复触发；`GM_openInTab(active:false)` 打开后台 Actions 页，URL hash 携带 attempt id。 |
 | **3 后台授权** | 后台标签页的 Actions 页 | 轮询找 banner 文案 → 按文本 / Primer tooltip-host 模式（`aria-describedby` 指向的 tooltip）定位官方授权按钮 → 点击 → 20 秒内确认 banner 消失 → 结果写回 GM 存储 → 打开方收到通知后关闭后台标签页。 |
 
 存储分工：
 
-- `sessionStorage`（`ghfaa:task`）——本标签页的 fork 意图，随标签页生死，天然隔离“别的标签页/别的时刻的 fork”。
+- `sessionStorage`（`ghfaa:task`）——本标签页的 fork 意图（fork 页的页面状态也会武装它），随标签页生死，天然隔离“别的标签页/别的时刻的 fork”。
 - GM 存储（`ghfaa:attempts`）——跨标签页握手与完成通知的 attempt 表，按 attemptId 索引，15 分钟 TTL 自动清理。
 
 防呆设计：
@@ -55,7 +55,7 @@ fork 出来的仓库默认禁用 workflows（页面上是
 
 ### 覆盖范围与已知限制
 
-- 适用于所有仓库的 fork；只对**本次点击**创建的 fork 生效（fork 目标必须来自实际跳转 URL + 任务新鲜度校验），手动浏览旧 fork 不会触发。
+- 适用于所有仓库的 fork；只对**本次 fork 流程**生效（fork 目标必须来自实际跳转 URL + 任务新鲜度校验），手动浏览普通仓库/旧 fork 不会触发。为避免漏检，仅停留在 fork 页 `/{owner}/{repo}/fork` 也会开启 1 小时 TTL 的 URL 跳转监听（即使 submit/click 监听器都没捕获）；未跳转到新仓库 URL 时不会触发。
 - `active:false` 是向浏览器请求后台打开，个别浏览器配置下仍可能短暂抢占焦点。
 - GitHub 更改 banner 或授权按钮文案会导致脚本超时并报 `failed`（不会误点别的按钮）；界面语言非英文时同理（按英文文案匹配）。
 - 超大仓库的 fork 进入异步队列（“fork queued”）时，redirect 可能先落回上游页；脚本会继续等，但你需在 1 小时 TTL 内访问一次新 fork 页面才会触发。
@@ -82,7 +82,7 @@ deno run -A --no-check scripts/smoke.mjs
 node scripts/fork-completion.test.mjs
 ```
 
-覆盖意图记录、实际 URL 解析目标（含重命名 fork）、fork 进行中提示双重验证、梯度降频/TTL/404 三次中止、后台授权与去重。真实浏览器行为仍以「手动测试清单」为准（stub 不能替代真 DOM）。
+覆盖意图记录（submit 的 OR 判断 + 页面状态武装）、submit 未捕获时的目标 URL 检测、实际 URL 解析目标（含重命名 fork）、fork 进行中提示双重验证、梯度降频/TTL/404 三次中止、后台授权与去重。真实浏览器行为仍以「手动测试清单」为准（stub 不能替代真 DOM）。
 
 ### 背景与现状（社区讨论 · 功能建议 · 替代方案）
 

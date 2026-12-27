@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub - Auto Enable Actions After Fork
 // @namespace    https://github.com/takomitkm
-// @version      3.3.0
+// @version      3.3.1
 // @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (target resolved from the actual URL the browser navigates to), opens its Actions page in a background tab (active:false), auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
 // @author       takomitkm
 // @match        https://github.com/*
@@ -26,9 +26,14 @@
  *   Phase 1  On any fork form page (/OWNER/REPO/fork), passive capture-phase
  *            listeners record the user's "Create fork" intent (form submit or
  *            button click, matched by button text — never by fragile CSS
- *            classes) into sessionStorage. Only the upstream page is stored;
- *            the fork target (owner/repo) is NOT guessed. GitHub's own fork
- *            behavior is not modified in any way.
+ *            classes) into sessionStorage. A submit counts when (a) its
+ *            submitter is the "Create fork" button, or (b) event.submitter is
+ *            null and the submitted form is confirmed to be the fork form.
+ *            Being on a fork form page also arms the URL-transition watch on
+ *            its own (page-state detection), so a missed submit listener can
+ *            never prevent the redirect from being detected. Only the
+ *            upstream page is stored; the fork target (owner/repo) is NOT
+ *            guessed. GitHub's own fork behavior is not modified in any way.
  *
  *   Phase 2  A MutationObserver plus a polling fallback (starts at 5s, backs
  *            off to 10s/20s/30s/60s for long forks, aborts at 1h) watch for the
@@ -150,7 +155,7 @@
     // GitHub's SPA (turbo) navigation.
     // ---------------------------------------------------------------
 
-    function recordForkIntent() {
+    function recordForkIntent(trigger = 'event') {
         if (!CONFIG.forkPageRe.test(location.pathname)) return;
 
         const segments = location.pathname.replace(/\/+$/, '').split('/').filter(Boolean);
@@ -168,25 +173,54 @@
         // tab switched to the background still finishes the detection.
         stopForkMonitor();
         ss.set(TASK_KEY, task);
-        log('Fork creation intent recorded:', upstream, `(${task.id}) — target comes from the actual URL after redirect`);
+        if (trigger === 'fork-page') {
+            log('Fork page armed for URL-transition detection:', upstream, `(${task.id})`);
+        } else {
+            log('Fork creation intent recorded:', upstream, `(${task.id}) — target comes from the actual URL after redirect`);
+        }
         startForkMonitor();
+    }
+
+    // Page-state detection: being on a fork form page is itself a signal that
+    // a fork flow is in progress. Arm the URL-transition watch from that state
+    // even when neither the submit nor the click listener captured an action,
+    // so the target repository URL is still discovered after the navigation.
+    // Scoped strictly to fork pages — ordinary GitHub pages never get a task.
+    function armForkPageWatch() {
+        if (!CONFIG.forkPageRe.test(location.pathname)) return;
+        const pending = ss.get(TASK_KEY);
+        if (pending && typeof pending === 'object' && fresh(pending.createdAt)) return;
+        recordForkIntent('fork-page');
+    }
+
+    // Is the submitted form GitHub's fork form? Its action is the fork page
+    // path (/OWNER/REPO/fork). Used when a submission carries no submitter.
+    function isForkForm(form) {
+        let actionPath = '';
+        try {
+            actionPath = new URL(form.getAttribute('action') || location.href, location.origin).pathname;
+        } catch { actionPath = ''; }
+        return CONFIG.forkPageRe.test(actionPath);
     }
 
     document.addEventListener('submit', (event) => {
         const form = event.target;
         if (!(form instanceof HTMLFormElement)) return;
-        // Only a submitter actually labeled "Create fork" may record an intent.
-        // This also rules out GitHub's "you already have a fork" form, whose
-        // button is labeled differently.
+
+        // OR logic — never reject a submission just because submitter is null:
+        //   - submitter present: only the "Create fork" button captures the
+        //     intent (this also rules out GitHub's "you already have a fork"
+        //     form, whose button is labeled differently);
+        //   - submitter === null: the submission is still valid (implicit
+        //     Enter-key submission or programmatic submit), so capture when
+        //     the submitted form itself is confirmed to be GitHub's fork form.
         if (event.submitter) {
             const label = normalize(event.submitter.textContent || event.submitter.value || '');
             if (label !== CONFIG.createButtonText) return;
+            recordForkIntent();
+            return;
         }
-        let actionPath = '';
-        try {
-            actionPath = new URL(form.getAttribute('action') || location.href, location.origin).pathname;
-        } catch { actionPath = ''; }
-        if (/\/fork\/?$/.test(actionPath)) recordForkIntent();
+        if (isForkForm(form)) recordForkIntent();
     }, true);
 
     document.addEventListener('click', (event) => {
@@ -198,6 +232,13 @@
         const label = normalize(button.textContent || button.value || '');
         if (label === CONFIG.createButtonText) recordForkIntent();
     }, true);
+
+    // GitHub navigations are SPA (Turbo/pjax) and do not re-inject the script,
+    // so re-check fork-page state on navigation events. The handler only arms
+    // on fork pages and never creates tasks for any other page.
+    for (const type of ['turbo:render', 'pjax:end']) {
+        document.addEventListener(type, () => armForkPageWatch(), true);
+    }
 
     // ---------------------------------------------------------------
     // Phase 2: wait until GitHub has finished the fork and the tab shows a
@@ -585,12 +626,15 @@
     }
 
     // A tab that reloads while a fork task is still pending resumes watching.
+    // A tab that loads directly on a fork form page arms the URL-transition
+    // watch from page state even when no submit/click event was captured.
     if (!(location.hash || '').startsWith(HASH_PREFIX)) {
         const pending = ss.get(TASK_KEY);
         if (pending && typeof pending === 'object') {
             if (fresh(pending.createdAt)) startForkMonitor();
             else ss.del(TASK_KEY);
         }
+        armForkPageWatch();
     }
 
     // ---------------------------------------------------------------
