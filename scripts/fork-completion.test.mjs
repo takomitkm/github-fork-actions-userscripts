@@ -99,6 +99,9 @@ function makePage(overrides = {}) {
     frameBusy: false,
     contentBusy: false,
     progress: false,
+    modern: false,          // modern logged-in React repo UI markers
+    directory: false,       // data-testid=directory-content present
+    forkParentHref: '',     // modern [data-testid="fork-parent"] link href
     forkForm: null,         // form action string when the fork form is on screen
     createForkButton: false,
     forkFragment: false,
@@ -160,6 +163,18 @@ function makePage(overrides = {}) {
   Object.defineProperty(contentEl, 'textContent', { get() { return state.contentText; } });
 
   const mainEl = makeElement({ id: 'js-repo-pjax-container' });
+  const modernMainEl = makeElement({ id: 'ui-service-main-content' }, {
+    get innerText() { return state.contentText; },
+    get textContent() { return state.contentText; },
+  });
+  Object.defineProperty(modernMainEl, 'innerText', { get() { return state.contentText; } });
+  Object.defineProperty(modernMainEl, 'textContent', { get() { return state.contentText; } });
+  const directoryEl = makeElement({ 'data-testid': 'directory-content' });
+  const forkParentHostEl = makeElement({ 'data-testid': 'fork-parent' }, {
+    querySelector: (sel) => (String(sel).includes('a[href]') && state.forkParentHref
+      ? makeElement({ href: state.forkParentHref })
+      : null),
+  });
   const nameLinkEl = makeElement({ 'data-testid': 'repo-name-link' }, {
     getAttribute: (name) => (name === 'href' ? state.nameLinkHref : null),
   });
@@ -197,10 +212,13 @@ function makePage(overrides = {}) {
       const meta = /^meta\[name="([^"]+)"\]$/.exec(s);
       if (meta) return metaEl(meta[1]);
       if (s === 'main#js-repo-pjax-container') return state.shell ? mainEl : null;
+      if (s === 'main#ui-service-main-content') return state.modern ? modernMainEl : null;
       if (s === '#repo-content-pjax-container') return state.shell ? contentEl : null;
       if (s === 'turbo-frame#repo-content-turbo-frame') return state.shell ? frameEl : null;
       if (s === 'nav[aria-label="Repository"]') return state.nav ? navEl : null;
       if (s === '[data-testid="repo-name-link"]') return nameLinkEl;
+      if (s === '[data-testid="fork-parent"]') return state.forkParentHref ? forkParentHostEl : null;
+      if (s === '[data-testid="directory-content"]') return state.directory ? directoryEl : null;
       if (s.includes('form[action$="/fork"]')) return state.forkForm ? forkFormEl : null;
       if (s.includes('include-fragment')) return state.forkFragment ? fragmentEl : null;
       return null;
@@ -283,6 +301,33 @@ function completeRepoPage(overrides = {}) {
     nav: true,
     app: true,
     contentText: 'main README.md scripts LICENSE files in the repository',
+    ...overrides,
+  });
+}
+
+function modernRepoPage(overrides = {}) {
+  const owner = overrides.owner || OWNER;
+  const repo = overrides.repo || REPO;
+  const nwo = `${owner}/${repo}`;
+  return makePage({
+    pathname: `/${nwo}`,
+    title: `${nwo}: modern React repository page`,
+    bodyText: `${nwo} forked from ${UPSTREAM} Files README Actions`,
+    metas: {
+      'react-app-name': { content: 'code-view' },
+      'data-router-route-id': { content: 'codeViewRepoRoute' },
+      'route-pattern': { content: '/$owner/$repo/' },
+      'current-repo-nwo': { content: nwo },
+      'octolytics-dimension-repository_nwo': { content: nwo },
+      'user-login': { content: OWNER },
+    },
+    modern: true,
+    directory: true,
+    forkParentHref: `/${UPSTREAM}`,
+    nav: true,
+    nameLinkHref: `/${nwo}`,
+    navActionsHref: `/${nwo}/actions`,
+    contentText: 'main README.md scripts LICENSE files in the repository (modern UI)',
     ...overrides,
   });
 }
@@ -1647,6 +1692,48 @@ await withEnv(completeRepoPage(), async (env) => {
     env2.timers.cleanup();
   }
 }
+
+// ---------------------------------------------------------------------------
+// 16. Modern logged-in React repo UI (real Firefox 2026-12-29) support.
+// ---------------------------------------------------------------------------
+await withEnv(modernRepoPage(), async (env) => {
+  seedTask(env, { id: 'r16a', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+  env.run();
+  await sleep(180);
+  check('R16a modern React repo page: Phase 2 completes and opens Actions tab',
+    env.openedTabs.length === 1
+    && env.openedTabs[0].url.startsWith(`https://github.com/${NWO}/actions#ghfaa=`));
+});
+
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.fireCreateForkClick();
+  const nwo = NWO;
+  Object.assign(env.pageRef.state, {
+    pathname: `/${nwo}`,
+    title: `${nwo}: modern React repository page`,
+    bodyText: `${nwo} forked from ${UPSTREAM} Files README Actions`,
+    metas: {
+      'react-app-name': { content: 'code-view' },
+      'data-router-route-id': { content: 'codeViewRepoRoute' },
+      'route-pattern': { content: '/$owner/$repo/' },
+      'current-repo-nwo': { content: nwo },
+      'octolytics-dimension-repository_nwo': { content: nwo },
+      'user-login': { content: OWNER },
+    },
+    modern: true,
+    directory: true,
+    forkParentHref: `/${UPSTREAM}`,
+    nav: true,
+    nameLinkHref: `/${nwo}`,
+    navActionsHref: `/${nwo}/actions`,
+    contentText: 'main README.md scripts LICENSE files in the repository (modern UI)',
+  });
+  env.pageRef.mutate();
+  await sleep(200);
+  check('R16b modern fork-parent landing confirms task and completes',
+    env.openedTabs.length === 1 && env.getTask() === null);
+});
 
 console.log(failures === 0 ? 'FORK COMPLETION: PASS' : `FORK COMPLETION: FAIL (${failures} failure(s))`);
 if (typeof Deno !== 'undefined') Deno.exit(failures ? 1 : 0);

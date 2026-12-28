@@ -87,6 +87,7 @@ fork 出来的仓库默认禁用 workflows（页面上是
 - GitHub 更改 banner / 授权按钮文案 / Actions 正向 UI 文本标记会导致超时并报 `failed` 或 `unknown`（不会误点别的按钮、不会伪造成功）；界面语言非英文时同理（按英文文案匹配）。
 - 超大仓库的 fork 进入异步队列（“fork queued”）时，redirect 可能先落回上游仓库根页；脚本会继续等（根页在流程内刷新 `lastSeenAt`，受绝对上限约束），目标 URL 落定后按 identity 验证创建任务。
 - 正式任务的 1 小时 TTL 只在确认落到目标新仓库 URL 时开始；**在 Fork 页久留不消耗它**（阶段 1A 只维护轻量 `ghfaa:pending`，与 1 小时 TTL 无关）。
+- 已支持基于真实 Firefox 登录态核对的新版 React 仓库页标记（`react-app-name=code-view`、`data-router-route-id=codeViewRepoRoute`、`current-repo-nwo`、`data-testid=fork-parent`/`directory-content`/`repo-name-link`、`main#ui-service-main-content`），同时保留经典仓库页标记；GitHub 若再次改版需真实浏览器复核并更新。
 - 正向 `usable`/`no-workflows` 文本标记来自公开 Actions 页观察；Fork 首次启用完成后的真实 DOM（含无 workflow 的 fork）**尚未在真实浏览器确认**，需按手动测试清单验证，不可把 stub 测试当作 E2E。
 - Fork 进度 banner 的专属 DOM 结构尚未在真实页面确认；当前使用既有 fork 表单/进度片段结构 + 上下文文本正则（`Forking <owner>/<repo>` 与 `It should only take a few seconds` 同现），如 GitHub 结构/文案变化需真实浏览器复核并更新。
 - **不再拦截/阻止 GitHub 原生 fork 提交**；脚本只做被动 capture 监听。

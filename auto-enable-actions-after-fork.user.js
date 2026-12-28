@@ -418,10 +418,43 @@
     // ---------------------------------------------------------------
 
     // Structural markers below were checked against live github.com pages on
-    // 2026-12-26 (repository home + forked repository home). They are semantic
-    // hooks (ids, route meta tags, data-testid, aria-label), not hashed CSS
-    // class names, so Primer class renames do not break them.
+    // 2026-12-26/29. GitHub serves two repository UI shapes:
+    //   old/classic pages: route-controller/files, octolytics nwo + parent meta,
+    //                      main#js-repo-pjax-container, #repo-content-pjax-container,
+    //                      turbo-frame#repo-content-turbo-frame, react-app[data-ssr]
+    //   modern React UI (seen while logged in): react-app-name=code-view,
+    //                      data-router-route-id=codeViewRepoRoute, current-repo-nwo,
+    //                      main#ui-service-main-content, data-testid=fork-parent,
+    //                      data-testid=directory-content, data-testid=repo-name-link
+    // Both shapes are supported; only semantic hooks (meta, ids, data-testid,
+    // aria-label) are used, never hashed CSS class names.
     const REPO_ROUTE_PATTERN = '/:user_id/:repository';
+    const REPO_ROUTE_PATTERN_MODERN = '/$owner/$repo/';
+
+    function isModernRepoUi() {
+        return metaContent('react-app-name') === 'code-view'
+            || metaContent('data-router-route-id') === 'codeViewRepoRoute'
+            || Boolean(document.querySelector('main#ui-service-main-content'));
+    }
+
+    function currentRepoNwo() {
+        return metaContent('octolytics-dimension-repository_nwo') || metaContent('current-repo-nwo');
+    }
+
+    function forkParentPathFromDom() {
+        try {
+            const host = document.querySelector('[data-testid="fork-parent"]');
+            if (!host) return '';
+            const link = host.querySelector('a[href]');
+            return link ? pathOfHref(link.getAttribute('href')) : '';
+        } catch { return ''; }
+    }
+
+    function forkParentPath() {
+        const meta = metaContent('octolytics-dimension-repository_parent_nwo');
+        if (meta) return `/${meta}`;
+        return forkParentPathFromDom();
+    }
 
     const monitor = {
         observer: null,
@@ -496,21 +529,36 @@
             return { complete: false, state: 'not-found', detail: 'GitHub 404 page' };
         }
 
-        // 1. Repository route + identity metadata. These <meta> tags are
-        //    emitted by GitHub's repository controller, not by the fork flow.
-        const nwo = metaContent('octolytics-dimension-repository_nwo');
+        // 1. Repository route + identity metadata (classic or modern React UI).
+        const modern = isModernRepoUi();
+        const nwo = currentRepoNwo();
         if (!sameRepo(nwo, `${task.owner}/${task.repo}`)) {
             return { complete: false, state: 'identity-mismatch', detail: `page identity is "${nwo || 'missing'}"` };
         }
-        const subject = metaContent('hovercard-subject-tag');
-        if (!subject.startsWith('repository:')) {
-            return { complete: false, state: 'identity-mismatch', detail: 'hovercard-subject-tag is not a repository' };
-        }
-        if (metaContent('route-pattern') !== REPO_ROUTE_PATTERN || metaContent('route-controller') !== 'files') {
-            return { complete: false, state: 'not-repo-route', detail: 'route meta does not describe a repository home' };
-        }
-        if (metaValue('selected-link') !== 'repo_source') {
-            return { complete: false, state: 'not-repo-home', detail: `selected-link is "${metaValue('selected-link') || 'missing'}"` };
+        if (!modern) {
+            const subject = metaContent('hovercard-subject-tag');
+            if (!subject.startsWith('repository:')) {
+                return { complete: false, state: 'identity-mismatch', detail: 'hovercard-subject-tag is not a repository' };
+            }
+            if (metaContent('route-pattern') !== REPO_ROUTE_PATTERN || metaContent('route-controller') !== 'files') {
+                return { complete: false, state: 'not-repo-route', detail: 'route meta does not describe a repository home' };
+            }
+            if (metaValue('selected-link') !== 'repo_source') {
+                return { complete: false, state: 'not-repo-home', detail: `selected-link is "${metaValue('selected-link') || 'missing'}"` };
+            }
+        } else {
+            const routeId = metaContent('data-router-route-id');
+            const appName = metaContent('react-app-name');
+            const pattern = metaContent('route-pattern');
+            if (routeId && routeId !== 'codeViewRepoRoute'
+                && appName !== 'code-view'
+                && pattern !== REPO_ROUTE_PATTERN_MODERN) {
+                return { complete: false, state: 'not-repo-route', detail: 'modern route meta does not describe a repository home' };
+            }
+            const parentPath = forkParentPath();
+            if (parentPath && !sameRepo(parentPath, task.upstream)) {
+                return { complete: false, state: 'identity-mismatch', detail: `fork parent is "${parentPath}"` };
+            }
         }
 
         // 2. Fork form / fork-progress UI must be gone.
@@ -523,11 +571,14 @@
 
         // 3. Complete repository shell: main container, repository navigation
         //    with an Actions entry, repo header linking to this exact repo.
-        const main = document.querySelector('main#js-repo-pjax-container');
-        const content = document.querySelector('#repo-content-pjax-container');
-        const frame = document.querySelector('turbo-frame#repo-content-turbo-frame');
+        const oldMain = document.querySelector('main#js-repo-pjax-container');
+        const oldContent = document.querySelector('#repo-content-pjax-container');
+        const oldFrame = document.querySelector('turbo-frame#repo-content-turbo-frame');
+        const newMain = document.querySelector('main#ui-service-main-content');
         const nav = document.querySelector('nav[aria-label="Repository"]');
-        if (!main || !content || !frame || !nav) {
+        const oldShell = Boolean(oldMain && oldContent && oldFrame && nav);
+        const newShell = Boolean(modern && newMain && nav);
+        if (!oldShell && !newShell) {
             return { complete: false, state: 'incomplete-repo-shell', detail: 'repository page shell is not rendered yet' };
         }
         const nameLink = document.querySelector('[data-testid="repo-name-link"]');
@@ -547,17 +598,28 @@
         }
 
         // 4. Repository content must be rendered (not a loading / progress
-        //    placeholder). Live repository home pages ship an SSR react-app
-        //    with embeddedData inside #repo-content-pjax-container.
-        if (frame.hasAttribute('busy') || content.getAttribute('aria-busy') === 'true' ||
-            content.querySelector('[aria-busy="true"], progress, [role="progressbar"]')) {
-            return { complete: false, state: 'repo-content-loading', detail: 'repository content is still loading' };
-        }
-        const app = content.querySelector('react-app[data-ssr="true"]');
-        const embedded = app && app.querySelector('script[data-target="react-app.embeddedData"]');
-        const contentText = normalize(content.innerText || content.textContent || '');
-        if (!app || !embedded || contentText.length < 20) {
-            return { complete: false, state: 'repo-content-not-rendered', detail: 'repository content is not rendered yet' };
+        //    placeholder). Classic home pages ship an SSR react-app with
+        //    embeddedData inside #repo-content-pjax-container; the modern React
+        //    UI renders inside main#ui-service-main-content with a directory
+        //    content table.
+        let contentText = '';
+        if (oldShell) {
+            if (oldFrame.hasAttribute('busy') || oldContent.getAttribute('aria-busy') === 'true' ||
+                oldContent.querySelector('[aria-busy="true"], progress, [role="progressbar"]')) {
+                return { complete: false, state: 'repo-content-loading', detail: 'repository content is still loading' };
+            }
+            const app = oldContent.querySelector('react-app[data-ssr="true"]');
+            const embedded = app && app.querySelector('script[data-target="react-app.embeddedData"]');
+            contentText = normalize(oldContent.innerText || oldContent.textContent || '');
+            if (!app || !embedded || contentText.length < 20) {
+                return { complete: false, state: 'repo-content-not-rendered', detail: 'repository content is not rendered yet' };
+            }
+        } else {
+            contentText = normalize(newMain.innerText || newMain.textContent || '');
+            const directory = document.querySelector('[data-testid="directory-content"]');
+            if (contentText.length < 40 || (!directory && contentText.length < 200)) {
+                return { complete: false, state: 'repo-content-not-rendered', detail: 'repository content is not rendered yet' };
+            }
         }
 
         // 5. Double-check that the fork has actually finished: a repo-looking
@@ -595,8 +657,10 @@
         const current = `/${segments[0]}/${segments[1]}`;
         if (sameRepo(current, pending.upstream)) return false;
         const upstreamNwo = pending.upstream.replace(/^\//, '');
-        const parent = metaContent('octolytics-dimension-repository_parent_nwo');
-        if (parent) return sameRepo(parent, upstreamNwo);
+        const parentPath = forkParentPath();
+        if (parentPath) return sameRepo(parentPath, pending.upstream);
+        const parentMeta = metaContent('octolytics-dimension-repository_parent_nwo');
+        if (parentMeta) return sameRepo(parentMeta, upstreamNwo);
         const login = metaContent('user-login');
         return Boolean(login) &&
             metaContent('octolytics-dimension-repository_is_fork') === 'true' &&
