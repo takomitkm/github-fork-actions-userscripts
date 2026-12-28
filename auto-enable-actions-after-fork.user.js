@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub - Auto Enable Actions After Fork
 // @namespace    https://github.com/takomitkm
-// @version      3.7.0
+// @version      3.7.1
 // @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (the 1-hour window starts only once the browser has actually landed on the target repository URL), then waits an extra postForkReadyDelay (5000ms) after that confirmation before opening the fork's Actions page in a background tab (active:false). On the Actions page (browser interaction only, no backend permission verification): if a stable disabled-workflows page with the official enable button is shown it clicks the button once, then requires a positive stable Actions-page state for done; if no authorization button is needed it finishes as no-action-needed. Never intercepts the fork itself. Works for every repository.
 // @author       takomitkm
 // @match        https://github.com/*

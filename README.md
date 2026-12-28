@@ -16,7 +16,7 @@ Click the <a href="https://raw.githubusercontent.com/takomitkm/github-fork-actio
 
 本仓库是唯一维护入口，问题反馈：<a href="https://github.com/takomitkm/github-fork-actions-userscripts/issues" target="_blank">takomitkm/github-fork-actions-userscripts/issues</a>
 
-## [auto-enable-actions-after-fork.user.js](auto-enable-actions-after-fork.user.js) · v3.7.0
+## [auto-enable-actions-after-fork.user.js](auto-enable-actions-after-fork.user.js) · v3.7.1
 
 点击 **Create fork** 之后，自动等新 fork **真正创建完成**，再在**后台标签页**（`active:false`）里打开它的 Actions 页面，自动点击 GitHub 官方的
 **“I understand my workflows, go ahead and enable them”** 授权按钮，完成后自动关闭后台标签页。
@@ -59,7 +59,7 @@ fork 出来的仓库默认禁用 workflows（页面上是
 - 只有**真实 submit/click 意图** + 目标新仓库 URL 身份确认都会成立才会创建正式任务；仅在 `/fork` 页面停留不点击、随后访问已有 Fork 不会触发；普通 upstream 子页面不会续期 pending。
 - GM 存储读写抛异常时监控器不崩溃、任务不静默丢失（存储恢复后可重试）；`GM_openInTab` 失败会记录明确的 `failed` attempt；listener 不可用时保留轮询 fallback；watchdog 仍会收尾。
 
-### Actions 页面交互与状态机（v3.7.0）
+### Actions 页面交互与状态机（v3.7.1）
 
 阶段 3 的职责是**尝试完成 GitHub Fork Actions 首次授权操作**，而不是证明 GitHub 后端权限状态；**不存在对 `/repos/{owner}/{repo}/actions/permissions` 的 API 探测**（该端点 `enabled` 不能证明 Fork 首次工作流启用已完成，见背景中的 Discussion #211109）。
 
@@ -87,6 +87,7 @@ fork 出来的仓库默认禁用 workflows（页面上是
 - GitHub 更改 banner / 授权按钮文案 / Actions 正向 UI 文本标记会导致超时并报 `failed` 或 `unknown`（不会误点别的按钮、不会伪造成功）；界面语言非英文时同理（按英文文案匹配）。
 - 超大仓库的 fork 进入异步队列（“fork queued”）时，redirect 可能先落回上游仓库根页；脚本会继续等（根页在流程内刷新 `lastSeenAt`，受绝对上限约束），目标 URL 落定后按 identity 验证创建任务。
 - 正式任务的 1 小时 TTL 只在确认落到目标新仓库 URL 时开始；**在 Fork 页久留不消耗它**（阶段 1A 只维护轻量 `ghfaa:pending`，与 1 小时 TTL 无关）。
+- 已在真实 Firefox 登录态（2026-12-29）完成一次完整验证：`actions/first-interaction` → Fork → Phase 2 完成确认 → 5 秒延迟 → 后台 Actions → 自动点击启用 → 页面无待启用横幅并显示 `All workflows`/`Workflow runs`；同时发现并修复了弯引号横幅匹配问题。
 - 已支持基于真实 Firefox 登录态核对的新版 React 仓库页标记（`react-app-name=code-view`、`data-router-route-id=codeViewRepoRoute`、`current-repo-nwo`、`data-testid=fork-parent`/`directory-content`/`repo-name-link`、`main#ui-service-main-content`），同时保留经典仓库页标记；GitHub 若再次改版需真实浏览器复核并更新。
 - 正向 `usable`/`no-workflows` 文本标记来自公开 Actions 页观察；Fork 首次启用完成后的真实 DOM（含无 workflow 的 fork）**尚未在真实浏览器确认**，需按手动测试清单验证，不可把 stub 测试当作 E2E。
 - Fork 进度 banner 的专属 DOM 结构尚未在真实页面确认；当前使用既有 fork 表单/进度片段结构 + 上下文文本正则（`Forking <owner>/<repo>` 与 `It should only take a few seconds` 同现），如 GitHub 结构/文案变化需真实浏览器复核并更新。
