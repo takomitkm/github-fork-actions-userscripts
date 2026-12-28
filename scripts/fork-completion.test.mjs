@@ -32,11 +32,19 @@ const srcRaw = readFileSync(
 // pollInterval 5s -> 20ms
 const src = srcRaw
   .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
-  .replace('pendingTtl: 30 * 60 * 1000,', 'pendingTtl: 2000,')
+  .replace('pendingTtl: 5 * 60 * 1000,', 'pendingTtl: 2000,')
+  .replace('pendingMaxAge: 15 * 60 * 1000,', 'pendingMaxAge: 10000,')
   .replace('pollInterval: 5000,', 'pollInterval: 20,')
   .replace('postForkReadyDelay: 5000,', 'postForkReadyDelay: 30,')
-  .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
-if (src === srcRaw) throw new Error('fork-completion: CONFIG replace failed (script changed?)');
+  .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)')
+  .replace('setTimeout(closeTab, 1500)', 'setTimeout(closeTab, 20)');
+if (src === srcRaw
+  || !src.includes('pendingTtl: 2000,')
+  || !src.includes('pendingMaxAge: 10000,')
+  || !src.includes('postForkReadyDelay: 30,')
+  || !src.includes('setTimeout(closeTab, 20)')) {
+  throw new Error('fork-completion: CONFIG replace failed (script changed?)');
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const OWNER = 'me';
@@ -146,6 +154,10 @@ function makePage(overrides = {}) {
       return null;
     },
   });
+  // makeElement copies plain values; keep innerText/textContent live so later
+  // state mutations (fillCompleteRepoState) are visible like the real DOM.
+  Object.defineProperty(contentEl, 'innerText', { get() { return state.contentText; } });
+  Object.defineProperty(contentEl, 'textContent', { get() { return state.contentText; } });
 
   const mainEl = makeElement({ id: 'js-repo-pjax-container' });
   const nameLinkEl = makeElement({ 'data-testid': 'repo-name-link' }, {
@@ -157,7 +169,7 @@ function makePage(overrides = {}) {
   const documentElement = {};
 
   const document = {
-    title: state.title,
+    get title() { return state.title; },
     readyState: 'complete',
     visibilityState: 'visible',
     documentElement,
@@ -279,9 +291,9 @@ function completeRepoPage(overrides = {}) {
 // Sandbox runner
 // ---------------------------------------------------------------------------
 
-function createEnv(page, scriptSrc = src) {
+function createEnv(page, scriptSrc = src, sharedGm = null) {
   const ssMap = new Map();
-  const gm = new Map();
+  const gm = sharedGm || new Map();
   const openedTabs = [];
   const intervals = new Set();
   const timeouts = new Set();
@@ -337,17 +349,20 @@ function createEnv(page, scriptSrc = src) {
     GM_addValueChangeListener: () => 1,
     GM_openInTab: (url, opts) => {
       openedTabs.push({ url, opts });
-      return { close() {} };
+      return { close() { tabCloseCalls += 1; } };
     },
   };
 
+  let tabCloseCalls = 0;
   vm.createContext(ctx);
   return {
     ctx,
     pageRef: page,
     ssMap,
     openedTabs,
+    gm,
     timers,
+    tabCloseCalls: () => tabCloseCalls,
     run() { vm.runInContext(scriptSrc, ctx); },
     fireCreateForkClick() {
       const btn = { textContent: 'Create fork' };
@@ -408,19 +423,31 @@ function seedTask(env, task) {
 // formal task and must NOT start the completion TTL.
 // ---------------------------------------------------------------------------
 
-// R1. Fork page open (boot): pending state only, no task.
+// R1. Merely opening the fork page arms NOTHING: no pending, no task, no watch.
+//     A real Create fork submit/click intent is required (page-source fallback
+//     removed: parent meta only proves a fork relationship, not new creation).
 await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
-  const before = Date.now();
   env.run();
-  const pending = env.getPending();
-  check('R1 fork page armed: pending state with upstream exists',
-    pending && pending.upstream === `/${UPSTREAM}` && pending.source === 'page' &&
-    typeof pending.armedAt === 'number');
-  check('R1 fork page armed: NO formal task created', env.getTask() === null);
-  check('R1 fork page armed: URL-transition watch is active', env.pageRef.activeObservers() === 1);
+  check('R1 fork page alone: NO pending state is armed', env.getPending() === null);
+  check('R1 fork page alone: NO formal task created', env.getTask() === null);
+  check('R1 fork page alone: no URL-transition watch is active', env.pageRef.activeObservers() === 0);
   await sleep(80);
-  check('R1 fork page armed: no Actions tab while only pending exists',
-    env.openedTabs.length === 0 && env.getTask() === null);
+  check('R1 fork page alone: no Actions tab', env.openedTabs.length === 0 && env.getTask() === null);
+});
+
+// R1b. Open /fork WITHOUT clicking, then visit an EXISTING fork whose parent
+//      meta matches the upstream: must NOT treat it as a newly created fork.
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  await sleep(20);
+  // Simulate navigating to a pre-existing fork of up/r1.
+  fillCompleteRepoState(env.pageRef, OWNER, REPO, UPSTREAM);
+  env.pageRef.mutate();
+  env.pageRef.document.dispatch('turbo:render');
+  await sleep(120);
+  check('R1b open /fork + no click + visit existing fork: no formal task',
+    env.getTask() === null && env.getPending() === null);
+  check('R1b existing fork visit: no Actions tab opened', env.openedTabs.length === 0);
 });
 
 // R2. Create fork submit captured: intent recorded, still no formal task.
@@ -483,18 +510,19 @@ await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
   check('R4d submit OR: null submitter + non-fork form does not capture', env.getPending() === null);
 });
 
-// R6. User stays on the fork page far beyond the compressed task TTL: the
-//     pending watch refreshes while the user is in the flow, no formal task
-//     is ever created, no tab opens.
+// R6. User captures real Create fork intent, then stays on the fork page far
+//     beyond the compressed task TTL (and past pendingTtl): the in-flow watch
+//     refreshes lastSeenAt (bounded by pendingMaxAge), no formal task, no tab.
 await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
   env.run();
+  env.fireCreateForkClick();
   await sleep(1200);   // > 2x the compressed 500ms task TTL
   const pending = env.getPending();
   check('R6 long wait on fork page: still pending only, no task',
     env.getTask() === null && pending !== null);
   check('R6 long wait on fork page: no Actions tab', env.openedTabs.length === 0);
   await sleep(2600);   // > compressed pendingTtl while STILL on the fork page
-  check('R6 long wait on fork page: watch survives (live flow keeps the arm alive)',
+  check('R6 long wait on fork page: watch survives (in-flow keeps it alive within cap)',
     env.getPending() !== null && env.getTask() === null && env.pageRef.activeObservers() === 1);
 });
 
@@ -678,21 +706,22 @@ await withEnv(makePage({
     env.openedTabs.length === 1 && env.getTask() === null);
 });
 
-// R10. Waiting LONGER than the completion TTL in stage A (simulated by an old
-//      armedAt while still on the fork page) must not leave the freshly
-//      promoted task already expired: it gets a full window and completes.
+// R10. Waiting longer than the completion TTL in stage A (within the absolute
+//      pending cap) must not leave the freshly promoted task already expired:
+//      it gets a full window and completes.
 await withEnv(makePage({
   pathname: '/up/r1/fork',
   contentText: 'main README.md scripts LICENSE files in the repository',
 }), async (env) => {
   env.run();
   env.fireCreateForkClick();
-  // Simulate an hour-plus of waiting on the fork page (compressed TTLs: both
-  // taskTimeout=500ms and pendingTtl=2000ms are far smaller than this rewind).
+  // Rewind the intent past taskTimeout (500ms) but still inside pendingMaxAge
+  // (10000ms): the promoted task must be born fresh.
   const stale = env.getPending();
-  stale.armedAt = Date.now() - 70 * 60 * 1000;
+  stale.armedAt = Date.now() - 1800;
+  stale.lastSeenAt = Date.now() - 1800;
   env.ssMap.set('ghfaa:pending', JSON.stringify(stale));
-  env.pageRef.mutate();      // still on the fork page -> live refresh
+  env.pageRef.mutate();      // still on the fork page -> in-flow refresh
   await sleep(60);
   check('R10 long stage-A wait: refresh keeps pending alive, never a task',
     env.getPending() !== null && env.getTask() === null);
@@ -703,6 +732,31 @@ await withEnv(makePage({
   check('R10 task promoted after long wait is NOT born expired: completes',
     env.openedTabs.length === 1 && env.getTask() === null);
 });
+
+// R10c. Absolute pending cap: even while staying on the fork page forever, a
+//       pending intent is cleared once pendingMaxAge elapses (never infinite).
+{
+  const shortMaxSrc = srcRaw
+    .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
+    .replace('pendingTtl: 5 * 60 * 1000,', 'pendingTtl: 2000,')
+    .replace('pendingMaxAge: 15 * 60 * 1000,', 'pendingMaxAge: 400,')
+    .replace('pollInterval: 5000,', 'pollInterval: 20,')
+    .replace('postForkReadyDelay: 5000,', 'postForkReadyDelay: 30,')
+    .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
+  const page = makePage({ pathname: '/up/r1/fork' });
+  const env = createEnv(page, shortMaxSrc);
+  try {
+    env.run();
+    env.fireCreateForkClick();
+    await sleep(80);
+    check('R10c absolute cap: pending exists right after click', env.getPending() !== null);
+    await sleep(800);   // > pendingMaxAge (400ms), still on the fork page
+    check('R10c absolute cap: pending cleared even while in the fork flow',
+      env.getPending() === null && env.getTask() === null);
+  } finally {
+    env.timers.cleanup();
+  }
+}
 
 // R10b. TTL anchor: click (pending armed) a measurable gap BEFORE the landing
 //       is confirmed. The promoted task's createdAt must be the confirmation
@@ -835,13 +889,15 @@ await withEnv(makePage({
 
   env.pageRef.state.pathname = '/up/r1/fork';
   env.pageRef.document.dispatch('turbo:render');
+  // No page-source arming: a real Create fork click is required.
+  env.fireCreateForkClick();
   const armed = env.getPending();
-  check('R-SPA entry: turbo:render on fork page arms stage-A watch only',
+  check('R-SPA entry: Create fork click on fork page arms stage-A watch only',
     armed && armed.upstream === `/${UPSTREAM}` && env.getTask() === null);
 
   fillCompleteRepoState(env.pageRef, OWNER, REPO);
   env.pageRef.mutate();
-  await sleep(80);
+  await sleep(120);
   check('R-SPA entry: confirmed target completes the flow once',
     env.openedTabs.length === 1 && env.getTask() === null);
 });
@@ -854,15 +910,16 @@ await withEnv(makePage({
   let env2 = null;
   try {
     env1.run();
+    env1.fireCreateForkClick();   // real intent (no page-source arming)
     const armed = env1.getPending();
-    check('R-cross-tab: fork page state arms the URL watch (no task, no TTL)',
+    check('R-cross-tab: captured Create fork intent exists (no task, no TTL)',
       armed && armed.upstream === `/${UPSTREAM}` && env1.getTask() === null);
 
     env2 = createEnv(completeRepoPage());
     for (const [key, value] of env1.ssMap) env2.ssMap.set(key, value);
     const before = Date.now();
     env2.run();
-    await sleep(120);
+    await sleep(140);
     check('R-cross-tab: landing document load creates the task and completes',
       env2.openedTabs.length === 1 &&
       env2.openedTabs[0].url.startsWith(`https://github.com/${NWO}/actions#ghfaa=`));
@@ -1170,11 +1227,14 @@ check('post-fork delay: production config is 5000ms (explicit ms config item)',
 function makeDelaySrc(delayMs, taskTimeoutMs = 5000) {
   const s = srcRaw
     .replace('taskTimeout: 60 * 60 * 1000,', `taskTimeout: ${taskTimeoutMs},`)
-    .replace('pendingTtl: 30 * 60 * 1000,', 'pendingTtl: 5000,')
+    .replace('pendingTtl: 5 * 60 * 1000,', 'pendingTtl: 5000,')
+    .replace('pendingMaxAge: 15 * 60 * 1000,', 'pendingMaxAge: 60000,')
     .replace('pollInterval: 5000,', 'pollInterval: 20,')
     .replace('postForkReadyDelay: 5000,', `postForkReadyDelay: ${delayMs},`)
     .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
-  if (!s.includes(`postForkReadyDelay: ${delayMs},`) || !s.includes(`taskTimeout: ${taskTimeoutMs},`)) {
+  if (!s.includes(`postForkReadyDelay: ${delayMs},`)
+    || !s.includes(`taskTimeout: ${taskTimeoutMs},`)
+    || !s.includes('pendingMaxAge: 60000,')) {
     throw new Error('makeDelaySrc: config replace failed');
   }
   return s;
@@ -1273,6 +1333,318 @@ function makeDelaySrc(delayMs, taskTimeoutMs = 5000) {
     check('expiry during delay: task cleared', !env.ssMap.has('ghfaa:task'));
   } finally {
     env.timers.cleanup();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Phase 1 intent capture (item 4): only real submit/click promotes;
+//     inner-element click, unrelated click, duplicate events, multiple upstreams.
+// ---------------------------------------------------------------------------
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  const btn = { textContent: 'Create fork' };
+  // Event target is an inner SVG/span element; closest() resolves the button.
+  env.pageRef.document.dispatch('click', {
+    target: { closest: (sel) => (String(sel).includes('button') ? btn : null) },
+  });
+  const pending = env.getPending();
+  check('R12a inner SVG/span click inside Create fork button is captured',
+    pending && pending.upstream === `/${UPSTREAM}` && pending.source === 'click');
+});
+
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.pageRef.document.dispatch('click', {
+    target: { closest: (sel) => (String(sel).includes('button')
+      ? { textContent: 'Watch repository' } : null) },
+  });
+  check('R12b unrelated button click does not capture intent',
+    env.getPending() === null && env.getTask() === null);
+});
+
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.fireCreateForkClick();
+  env.fireCreateForkClick();
+  fireSubmit(env, { action: '/up/r1/fork', submitter: { textContent: 'Create fork' } });
+  check('R12c duplicate click/submit events still leave one pending only',
+    env.getPending() !== null && env.getTask() === null);
+  fillCompleteRepoState(env.pageRef, OWNER, REPO);
+  env.pageRef.mutate();
+  await sleep(200);
+  check('R12c duplicate events produce exactly one Actions tab',
+    env.openedTabs.length === 1 && env.getTask() === null);
+});
+
+await withEnv(makePage({ pathname: '/up/r1/fork' }), async (env) => {
+  env.run();
+  env.fireCreateForkClick();
+  check('R12d first upstream pending', env.getPending() && env.getPending().upstream === '/up/r1');
+  env.pageRef.state.pathname = '/up/r2/fork';
+  env.fireCreateForkClick();
+  check('R12d switching fork page replaces pending with new upstream',
+    env.getPending() && env.getPending().upstream === '/up/r2');
+  fillCompleteRepoState(env.pageRef, 'me', 'r2x', 'up/r2');
+  env.pageRef.mutate();
+  await sleep(200);
+  check('R12d lands on fork of the newer upstream: one tab for me/r2x',
+    env.openedTabs.length === 1
+    && env.openedTabs[0].url.startsWith('https://github.com/me/r2x/actions#ghfaa='));
+});
+
+// ---------------------------------------------------------------------------
+// 13. Pending lifecycle (item 5): subpages don't refresh; async redirect-back
+//     keeps waiting; absolute cap already covered by R10c.
+// ---------------------------------------------------------------------------
+{
+  const tSrc = srcRaw
+    .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
+    .replace('pendingTtl: 5 * 60 * 1000,', 'pendingTtl: 200,')
+    .replace('pendingMaxAge: 15 * 60 * 1000,', 'pendingMaxAge: 2000,')
+    .replace('pollInterval: 5000,', 'pollInterval: 20,')
+    .replace('postForkReadyDelay: 5000,', 'postForkReadyDelay: 30,')
+    .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
+  if (!tSrc.includes('pendingTtl: 200,') || !tSrc.includes('pendingMaxAge: 2000,')) {
+    throw new Error('make timing src failed');
+  }
+  const page = makePage({ pathname: '/up/r1/fork' });
+  const env = createEnv(page, tSrc);
+  try {
+    env.run();
+    env.fireCreateForkClick();
+    env.pageRef.state.pathname = '/up/r1/issues';   // ordinary upstream subpage
+    env.pageRef.mutate();
+    await sleep(350);   // > pendingTtl (200ms)
+    check('R13a upstream subpage does NOT renew pending: expired, no task',
+      env.getPending() === null && env.getTask() === null && env.openedTabs.length === 0);
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+{
+  const tSrc = srcRaw
+    .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
+    .replace('pendingTtl: 5 * 60 * 1000,', 'pendingTtl: 200,')
+    .replace('pendingMaxAge: 15 * 60 * 1000,', 'pendingMaxAge: 5000,')
+    .replace('pollInterval: 5000,', 'pollInterval: 20,')
+    .replace('postForkReadyDelay: 5000,', 'postForkReadyDelay: 30,')
+    .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
+  const page = makePage({ pathname: '/up/r1/fork' });
+  const env = createEnv(page, tSrc);
+  try {
+    env.run();
+    env.fireCreateForkClick();
+    env.pageRef.state.pathname = '/up/r1';   // async/queued fork redirects back to upstream root
+    env.pageRef.mutate();
+    await sleep(500);   // > pendingTtl (200ms) but in-flow upstream root keeps it
+    check('R13b async fork redirect back to upstream root keeps waiting (within cap)',
+      env.getPending() !== null && env.getTask() === null);
+    fillCompleteRepoState(env.pageRef, OWNER, REPO);
+    env.pageRef.mutate();
+    await sleep(200);
+    check('R13b landing after async redirect promotes and opens one tab',
+      env.openedTabs.length === 1 && env.getTask() === null);
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Phase 2 Fork completion detection (item 6): plain "forking" word or the
+//     "few seconds" phrase alone must NOT block; real banner must.
+// ---------------------------------------------------------------------------
+await withEnv(completeRepoPage({
+  bodyText: `${NWO} forked from up/r1 Files README Actions`,
+  contentText: 'main README.md This document explains forking workflow and fork policy.',
+}), async (env) => {
+  seedTask(env, { id: 'r14a', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+  env.run();
+  await sleep(150);
+  check('R14a README contains word "forking" but no banner: fork completion allowed',
+    env.openedTabs.length === 1 && env.getTask() === null);
+});
+
+await withEnv(completeRepoPage({
+  contentText: 'main README.md CI note: It should only take a few seconds.',
+}), async (env) => {
+  seedTask(env, { id: 'r14b', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+  env.run();
+  await sleep(150);
+  check('R14b "It should only take a few seconds" without Forking banner: completion allowed',
+    env.openedTabs.length === 1 && env.getTask() === null);
+});
+
+await withEnv(completeRepoPage({
+  bodyText: `${NWO} Forking ${NWO}. It should only take a few seconds. Files README Actions`,
+}), async (env) => {
+  seedTask(env, { id: 'r14c', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+  env.run();
+  await sleep(120);
+  check('R14c real Forking banner present: still waiting, no tab',
+    env.openedTabs.length === 0 && env.ssMap.has('ghfaa:task'));
+  env.pageRef.state.bodyText = `${NWO} Files README Actions`;
+  env.pageRef.mutate();
+  await sleep(150);
+  check('R14c banner removed: completion proceeds', env.openedTabs.length === 1);
+});
+
+await withEnv(completeRepoPage({
+  bodyText: `${NWO} Files README Actions`,
+  shell: false, nav: false, app: false,
+}), async (env) => {
+  seedTask(env, { id: 'r14d', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+  env.run();
+  await sleep(120);
+  check('R14d no banner but shell incomplete: no premature Actions tab',
+    env.openedTabs.length === 0);
+  env.pageRef.state.shell = true;
+  env.pageRef.state.nav = true;
+  env.pageRef.state.app = true;
+  env.pageRef.mutate();
+  await sleep(180);
+  check('R14d shell completes: Actions tab opens', env.openedTabs.length === 1);
+});
+
+// ---------------------------------------------------------------------------
+// 15. Cross-tab / GM storage exception isolation (item 7 / 9.4).
+// ---------------------------------------------------------------------------
+// 15a. GM_openInTab throws -> determinate failed attempt, no crash, task consumed.
+await withEnv(completeRepoPage(), async (env) => {
+  env.ctx.GM_openInTab = () => { throw new Error('open failed'); };
+  seedTask(env, { id: 'r15a', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+  env.run();
+  await sleep(150);
+  const map = env.gm.get('ghfaa:attempts') || {};
+  const rec = Object.values(map).find((r) => r && r.note === 'could not open background tab');
+  check('R15a GM_openInTab failure: failed attempt recorded, no tab', env.openedTabs.length === 0
+    && rec && rec.status === 'failed' && /could not open background tab/.test(rec.note || ''));
+  check('R15a GM_openInTab failure: task consumed (determinate failure)', !env.ssMap.has('ghfaa:task'));
+});
+
+// 15b. GM storage write failure -> task NOT lost; recovers when storage returns.
+await withEnv(completeRepoPage(), async (env) => {
+  const origSet = env.ctx.GM_setValue;
+  let broken = true;
+  env.ctx.GM_setValue = (k, v) => { if (broken) throw new Error('storage write down'); origSet(k, v); };
+  seedTask(env, { id: 'r15b', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+  env.run();
+  await sleep(100);
+  check('R15b GM write failure: no tab opened and no silent task loss',
+    env.openedTabs.length === 0 && env.ssMap.has('ghfaa:task'));
+  broken = false;
+  await sleep(160);
+  check('R15b GM write recovered: task retried, background tab opened',
+    env.openedTabs.length === 1 && env.ssMap.get('ghfaa:task') === undefined);
+});
+
+// 15b2. GM storage read failure -> no crash; task kept; recovers.
+await withEnv(completeRepoPage(), async (env) => {
+  const origGet = env.ctx.GM_getValue;
+  let broken = true;
+  env.ctx.GM_getValue = (k, d) => { if (broken) throw new Error('storage read down'); return origGet(k, d); };
+  seedTask(env, { id: 'r15b2', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+  env.run();
+  await sleep(100);
+  check('R15b2 GM read failure: monitor survives, task kept, no tab',
+    env.openedTabs.length === 0 && env.ssMap.has('ghfaa:task'));
+  broken = false;
+  await sleep(160);
+  check('R15b2 GM read recovered: retry opens background tab',
+    env.openedTabs.length === 1);
+});
+
+// 15c. GM_addValueChangeListener unavailable -> polling fallback still closes tab.
+await withEnv(completeRepoPage(), async (env) => {
+  env.ctx.GM_addValueChangeListener = () => { throw new Error('listener unsupported'); };
+  seedTask(env, { id: 'r15c', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+  env.run();
+  await sleep(140);
+  check('R15c listener unavailable: tab still opened', env.openedTabs.length === 1);
+  const aid = env.openedTabs[0].url.split('#ghfaa=')[1];
+  const map = env.gm.get('ghfaa:attempts') || {};
+  if (map[aid]) map[aid].status = 'done';
+  env.gm.set('ghfaa:attempts', map);
+  await sleep(140);   // poller (20ms) + closeTab delay (20ms)
+  check('R15c listener unavailable: polling fallback detected terminal and closed tab',
+    env.tabCloseCalls() >= 1);
+});
+
+// 15d. Watchdog still bounds a hung background tab; late terminal not overwritten.
+{
+  const watchdogSrc = srcRaw
+    .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
+    .replace('pendingTtl: 5 * 60 * 1000,', 'pendingTtl: 2000,')
+    .replace('pendingMaxAge: 15 * 60 * 1000,', 'pendingMaxAge: 10000,')
+    .replace('pageTimeout: 90 * 1000,', 'pageTimeout: 100,')
+    .replace('verifyTimeout: 30 * 1000,', 'verifyTimeout: 100,')
+    .replace('pollInterval: 5000,', 'pollInterval: 20,')
+    .replace('postForkReadyDelay: 5000,', 'postForkReadyDelay: 30,')
+    .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)')
+    .replace('setTimeout(closeTab, 1500)', 'setTimeout(closeTab, 20)')
+    .replace('CONFIG.pageTimeout + CONFIG.verifyTimeout + 15000',
+      'CONFIG.pageTimeout + CONFIG.verifyTimeout + 50');
+  if (!watchdogSrc.includes('pageTimeout: 100,') || !watchdogSrc.includes('+ 50);')) {
+    throw new Error('watchdog src replace failed');
+  }
+  const env = createEnv(completeRepoPage(), watchdogSrc);
+  try {
+    seedTask(env, { id: 'r15d', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+    env.run();
+    await sleep(120);
+    check('R15d tab opened before watchdog', env.openedTabs.length === 1);
+    const aid = env.openedTabs[0].url.split('#ghfaa=')[1];
+    await sleep(350);   // watchdog = 100+100+50 = 250ms
+    const map = env.gm.get('ghfaa:attempts') || {};
+    check('R15d watchdog marks hung attempt failed and closes tab',
+      map[aid] && map[aid].status === 'failed' && /watchdog timeout/.test(map[aid].note || '')
+      && env.tabCloseCalls() >= 1);
+    // late callback must not resurrect / overwrite the terminal record
+    map[aid].status = 'failed';
+    map[aid].note = 'watchdog timeout';
+    env.gm.set('ghfaa:attempts', map);
+    await sleep(100);
+    const after = (env.gm.get('ghfaa:attempts') || {})[aid];
+    check('R15d late callbacks do not alter terminal attempt', after && after.status === 'failed');
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 15e. Corrupt/stale attempt map entries are pruned, not trusted.
+await withEnv(completeRepoPage(), async (env) => {
+  env.gm.set('ghfaa:attempts', {
+    stale: { status: 'opening', repo: 'x/y', t: Date.now() - 999999999 },
+    corrupt: { status: 'opening', t: 'not-a-number' },
+  });
+  seedTask(env, { id: 'r15e', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+  env.run();
+  await sleep(140);
+  const map = env.gm.get('ghfaa:attempts') || {};
+  const keys = Object.keys(map);
+  check('R15e corrupt/stale attempt entries pruned on write',
+    keys.length === 1 && !keys.includes('stale') && !keys.includes('corrupt')
+    && map[keys[0]].status === 'opening');
+});
+
+// 15f. Multiple attempts (two flows sharing one GM map) coexist.
+{
+  const sharedGm = new Map();
+  const env1 = createEnv(completeRepoPage(), src, sharedGm);
+  const env2 = createEnv(completeRepoPage(), src, sharedGm);
+  try {
+    seedTask(env1, { id: 'r15f1', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+    env1.run();
+    await sleep(140);
+    seedTask(env2, { id: 'r15f2', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+    env2.run();
+    await sleep(140);
+    const map = sharedGm.get('ghfaa:attempts') || {};
+    const opening = Object.values(map).filter((r) => r && r.status === 'opening');
+    check('R15f two concurrent attempts coexist in the GM attempt map', opening.length === 2);
+  } finally {
+    env1.timers.cleanup();
+    env2.timers.cleanup();
   }
 }
 

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GitHub - Auto Enable Actions After Fork
 // @namespace    https://github.com/takomitkm
-// @version      3.6.0
-// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (the 1-hour window starts only once the browser has actually landed on the target repository URL), then waits an extra postForkReadyDelay (5000ms) after that confirmation before opening the fork's Actions page in a background tab (active:false). On the Actions page: if the official "enable workflows" button is present it clicks it once and waits for the page to settle (no backend verification); if there is no authorization button it finishes as no-action-needed. Never intercepts the fork itself. Works for every repository.
+// @version      3.7.0
+// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (the 1-hour window starts only once the browser has actually landed on the target repository URL), then waits an extra postForkReadyDelay (5000ms) after that confirmation before opening the fork's Actions page in a background tab (active:false). On the Actions page (browser interaction only, no backend permission verification): if a stable disabled-workflows page with the official enable button is shown it clicks the button once, then requires a positive stable Actions-page state for done; if no authorization button is needed it finishes as no-action-needed. Never intercepts the fork itself. Works for every repository.
 // @author       takomitkm
 // @match        https://github.com/*
 // @exclude      https://github.com/settings/*
@@ -28,31 +28,34 @@
  *
  *   Stage A (waiting for the fork navigation) — on a fork form page
  *            (/OWNER/REPO/fork), passive capture-phase listeners record the
- *            user's "Create fork" intent (form submit or button click, matched
- *            by button text — never by fragile CSS classes) as lightweight
- *            PENDING state in sessionStorage, and being on a fork page arms a
- *            lightweight URL-transition watch on its own (page-state
- *            detection), so a missed submit listener can never prevent the
- *            redirect from being detected. NO formal task is created here and
- *            the 1-hour completion TTL does NOT run: time spent sitting on the
+ *            user's REAL "Create fork" intent (form submit or button click,
+ *            incl. clicks on inner SVG/span via closest(), matched by button
+ *            text — never by fragile CSS classes) as lightweight PENDING state
+ *            in sessionStorage. Merely opening a fork page arms NOTHING: no
+ *            page-source pending (parent meta only proves a fork RELATION, not
+ *            that this flow created it, so a later visit to an existing fork
+ *            must never promote). NO formal task is created here and the
+ *            1-hour completion TTL does NOT run: time spent sitting on the
  *            fork page costs nothing. A submit counts when (a) its submitter
  *            is the "Create fork" button, or (b) event.submitter is null and
- *            the submitted form is confirmed to be the fork form. The pending
- *            state only stores the upstream page; the fork target
- *            (owner/repo) is NOT guessed. GitHub's own fork behavior is not
- *            modified in any way.
+ *            the submitted form is confirmed to be the fork form. Pending has
+ *            an absolute cap (pendingMaxAge) plus an away-from-flow grace
+ *            (pendingTtl); only the fork form and upstream root count as in
+ *            flow — ordinary upstream subpages never refresh it. The pending
+ *            state only stores the upstream page; the fork target (owner/repo)
+ *            is NOT guessed. GitHub's own fork behavior is not modified.
  *
  *   Stage B (waiting for the fork to be created) — the formal task is created
- *            only once BOTH conditions are confirmed: an intent was captured
- *            (Create fork submit/click, or a pending armed from the fork page
- *            itself), and the URL has actually left the fork flow and landed
- *            on a repository that is NOT the upstream and whose identity says
- *            it is this fork (octolytics parent meta = the upstream repo;
- *            fallback: the repository belongs to the signed-in user). At that
- *            moment — not at fork-page open, click, or submit — the task
- *            record (owner/repo resolved from the landing URL) is written and
- *            the 1-hour TTL clock starts. An ordinary repository navigation
- *            without any pending intent can never start a task.
+ *            only once BOTH conditions are confirmed: a real submit/click
+ *            intent was captured (source 'submit' or 'click'), and the URL has
+ *            actually left the fork flow and landed on a repository that is
+ *            NOT the upstream and whose identity says it is this fork
+ *            (octolytics parent meta = the upstream repo; fallback: the
+ *            repository belongs to the signed-in user). At that moment — not
+ *            at fork-page open, click, or submit — the task record
+ *            (owner/repo resolved from the landing URL) is written and the
+ *            1-hour TTL clock starts. An ordinary repository navigation without
+ *            any real pending intent can never start a task.
  *
  *   Phase 2  A MutationObserver plus a polling fallback (starts at 5s, backs
  *            off to 10s/20s/30s/60s for long forks, aborts at 1h measured from
@@ -75,19 +78,19 @@
  *            during the delay prevents opening. Works while the tab is hidden.
  *
  *   Phase 3  Browser interaction ONLY — no API, no backend permission
- *            verification. The background tab follows the Actions page:
- *              - no authorization button (page rendered) -> finish as
+ *            verification. Explicit page states: loading / error / disabled
+ *            ('authorization-required') / no-workflows / usable / unknown.
+ *              - confirm known disabled banner + official enable button +
+ *                stable text BEFORE clicking; click ONCE (recorded clicked:true)
+ *              - post-click: only a stable POSITIVELY identified usable Actions
+ *                page (or explicit no-workflows) -> 'done'. Banner/button
+ *                disappearing alone is NEVER success; loading / error / other
+ *                prompts / unknown -> not success. Prompt still shown after
+ *                verifyTimeout -> 'failed'; still loading/unrecognizable ->
+ *                'unknown'
+ *              - already-usable or no-workflows page without a button ->
  *                'no-action-needed' (not a failure)
- *              - official enable button present -> click ONCE (record
- *                clicked:true), then wait a limited time for navigation /
- *                render: rendered Actions page without the pending-auth
- *                banner and without a clear error -> 'done'; 404 / navigated
- *                away / prompt still shown -> 'failed'; still loading or
- *                unrecognizable -> 'unknown' (never fake success)
  *              - 404 page -> reload up to maxReloads, then fail
- *            The banner/button disappearing alone is never treated as
- *            success (a loading or error page is not success), but no extra
- *            backend permission check is made after the click either.
  *            finish() is idempotent; 'done', 'failed', 'no-action-needed' and
  *            'unknown' are all terminal; `terminated` / `disposed` make late
  *            results no-ops; `disposed` covers the reload handoff.
@@ -112,18 +115,44 @@
         enableButtonText: 'I understand my workflows, go ahead and enable them',
         createButtonText: 'Create fork',
         notFoundText: 'This is not the web page you are looking for',
+        // Positive Actions-page evidence for the post-enable / already-enabled
+        // state. Observed on a real public Actions page on 2026-12-29
+        // (octocat/Hello-World/actions): title "All Workflow Runs · GitHub" and
+        // visible text "All workflows" / "Workflow runs". Whether these exact
+        // markers are also present on a freshly-enabled FORK (with and without
+        // workflow files) still needs real-browser manual verification — see
+        // README 手动测试清单. Text matching only; no invented CSS selectors.
+        actionsReadyMarkers: ['all workflows', 'workflow runs'],
+        noWorkflowsRe: /\bno workflows\b|does not have any workflows|\bhas no workflows\b/i,
+        signInTitleRe: /^Sign in to GitHub\b/i,
         // GitHub shows an in-progress banner like
         //   "Forking owner/repo. It should only take a few seconds."
-        // while the fork is being created. A repo-looking page can already be
-        // on screen while this banner is still up, so the fork is only truly
-        // ready when both anchors are absent from the page text.
-        forkInProgressAnchors: ['forking', 'it should only take a few seconds'],
+        // while the fork is being created. The primary fork-flow markers are
+        // structural (the /fork form, the "Create fork" control, the
+        // include-fragment[src*="/fork"] progress poll — all checked separately
+        // in inspectRepositoryPage). This combined-phrase regex is only the text
+        // fallback for the banner, and it deliberately requires "forking" and
+        // "it should only take a few seconds" to appear together: a README that
+        // merely contains the word "forking" (or the phrase on its own) must NOT
+        // block completion. The full banner is still caught here (double check).
+        forkInProgressRe: /\bforking\s+[a-z0-9_.-]+\/[a-z0-9_.-]+[.!?]?\s+it should only take a few seconds\b/i,
 
         taskTimeout: 60 * 60 * 1000,  // target URL confirmed -> complete repository page must appear within this (1h)
-        pendingTtl: 30 * 60 * 1000,   // stage A only: how long a fork-page intent stays valid while waiting for the navigation (NOT the 1h completion clock)
+        // Pending (stage A) lifecycle — kept SEPARATE from the formal task and
+        // its 1h TTL. pendingTtl is the grace window AFTER the tab leaves the
+        // fork flow (short, to catch the redirect while the target renders);
+        // pendingMaxAge is an ABSOLUTE cap measured from the intent, so pending
+        // can never live forever even if the user keeps browsing the upstream.
+        pendingTtl: 5 * 60 * 1000,    // away-from-fork-flow grace window (NOT the 1h completion clock)
+        pendingMaxAge: 15 * 60 * 1000, // absolute lifetime of a stage-A intent (ms)
         pageTimeout: 90 * 1000,       // background tab: time to find the action UI / settle
-        verifyTimeout: 20 * 1000,     // after clicking enable: limited wait for the page to navigate/render into its post-click state
-        postForkReadyDelay: 5000,     // ms of EXTRA wait AFTER fork completion is confirmed, BEFORE opening the Actions tab (starts only at completion confirmation)
+        verifyTimeout: 30 * 1000,     // after clicking enable: bounded wait for the post-click navigation/render to settle (see pageStableReads)
+        // Phase 3 page stability: the number of CONSECUTIVE reads whose
+        // normalized text is identical before a "rendered" conclusion is trusted.
+        // With the real pollInterval (5s) this is 2 x 5s = 10s of calm — NOT the
+        // "16 ticks ≈ 8s" the removed code mislabelled (16 x 5s is 80s).
+        pageStableReads: 2,
+        postForkReadyDelay: 5000,     // ms EXTRA wait AFTER fork completion is confirmed, BEFORE opening the Actions tab
         attemptTTL: 15 * 60 * 1000,   // GM attempt records older than this get pruned
         pollInterval: 5000,           // fallback poll starts at 5s; MutationObserver drives the fast path
         pollBackoff: [                // for long forks, back off the fallback poll
@@ -171,23 +200,62 @@
         },
     };
 
-    // GM attempt map, shared across tabs.
+    // GM attempt map, shared across tabs. Every GM call is exception-isolated:
+    // one throwing GM API must never break the fork monitor, and a corrupt or
+    // expired map must never be trusted. readAttempts() always returns a plain
+    // object (pruning expired/corrupt entries); writeAttempt() returns whether
+    // the write actually succeeded so callers can fail honestly instead of
+    // pretending a result was recorded.
     function readAttempts() {
-        const value = GM_getValue(ATTEMPTS_KEY, null);
-        return value && typeof value === 'object' ? value : {};
+        let value = null;
+        try {
+            value = GM_getValue(ATTEMPTS_KEY, null);
+        } catch (error) {
+            log('GM_getValue failed while reading attempts:', error);
+            return {};
+        }
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+        const now = Date.now();
+        const map = {};
+        for (const key of Object.keys(value)) {
+            const rec = value[key];
+            if (!rec || typeof rec !== 'object' || typeof rec.t !== 'number') continue;
+            if (now - rec.t > CONFIG.attemptTTL) continue;
+            map[key] = rec;
+        }
+        return map;
     }
 
     function writeAttempt(id, patch) {
-        const map = readAttempts();
         const now = Date.now();
-        for (const key of Object.keys(map)) {
-            const rec = map[key];
-            if (!rec || typeof rec.t !== 'number' || now - rec.t > CONFIG.attemptTTL) {
-                delete map[key];
+        let source = null;
+        try {
+            source = GM_getValue(ATTEMPTS_KEY, null);
+        } catch (error) {
+            log('GM_getValue failed while writing attempt:', error);
+            return false;
+        }
+        let map = {};
+        if (source && typeof source === 'object' && !Array.isArray(source)) {
+            for (const key of Object.keys(source)) {
+                const rec = source[key];
+                if (!rec || typeof rec !== 'object' || typeof rec.t !== 'number') continue;
+                if (now - rec.t > CONFIG.attemptTTL) continue;
+                map[key] = rec;
             }
         }
-        map[id] = { ...(map[id] || {}), ...patch, t: now };
-        GM_setValue(ATTEMPTS_KEY, map);
+        map[id] = {
+            ...(map[id] && typeof map[id] === 'object' ? map[id] : {}),
+            ...patch,
+            t: now,
+        };
+        try {
+            GM_setValue(ATTEMPTS_KEY, map);
+            return true;
+        } catch (error) {
+            log('GM_setValue failed while writing attempt:', error);
+            return false;
+        }
     }
 
     // ---------------------------------------------------------------
@@ -215,53 +283,72 @@
             : null;
     }
 
+    // Is the tab still inside the fork flow for this pending?
+    // Only two states count as "in flow":
+    //   - the fork FORM page for THIS upstream (/OWNER/REPO/fork);
+    //   - the upstream repository ROOT (the queued/async fork can redirect
+    //     back to /OWNER/REPO before landing on the new fork).
+    // Ordinary upstream subpages (issues, pulls, actions, blob, …) are NOT
+    // the fork flow — they must not refresh pending forever.
+    function isInForkFlow(pending, pathname) {
+        const here = String(pathname || '').replace(/\/+$/, '');
+        const upstream = String(pending.upstream || '').replace(/\/+$/, '');
+        if (!upstream) return false;
+        if (here === upstream) return true;
+        if (!CONFIG.forkPageRe.test(here)) return false;
+        const segments = here.split('/').filter(Boolean);
+        return segments.length === 3 && `/${segments[0]}/${segments[1]}` === upstream;
+    }
+
+    // Pending lifecycle (separate from the formal task's 1h TTL):
+    //   absolute cap  = armedAt + pendingMaxAge (never extended)
+    //   away window   = lastSeenAt + pendingTtl  (only applies once the tab
+    //                   has left the fork flow; in-flow refreshes lastSeenAt)
+    // Fresh = not past the absolute cap AND (in flow OR still within the
+    // away window). An expired pending can never create a formal task.
     function freshPending(pending, now = Date.now()) {
-        return now - pending.armedAt < CONFIG.pendingTtl;
+        if (typeof pending.armedAt !== 'number') return false;
+        if (now - pending.armedAt >= CONFIG.pendingMaxAge) return false;
+        if (isInForkFlow(pending, location.pathname)) return true;
+        const lastSeen = typeof pending.lastSeenAt === 'number' ? pending.lastSeenAt : pending.armedAt;
+        return now - lastSeen < CONFIG.pendingTtl;
     }
 
     // Recording an intent only writes stage-A pending state. A new intent
     // replaces any previous pending (one fork flow per tab at a time) and
     // drops a formal task the tab has navigated away from; it never starts
-    // the completion TTL by itself.
+    // the completion TTL by itself. Only REAL user intents are recorded:
+    // source 'submit' or 'click'. There is deliberately NO source:'page'
+    // arm: merely opening /OWNER/REPO/fork must never create a pending that
+    // could later promote (an existing fork's parent meta only proves a fork
+    // RELATION, not that it was created by this flow). Prefer no misfire.
     function recordForkIntent(source) {
         const upstream = forkUpstream();
         if (!upstream) return;
+        if (source !== 'submit' && source !== 'click') return;
         const pending = {
-            upstream,       // the page where Create fork was clicked (or armed from)
-            source,         // 'submit' | 'click' | 'page'
-            armedAt: Date.now(),
+            upstream,       // the page where Create fork was clicked/submitted
+            source,         // 'submit' | 'click'
+            armedAt: Date.now(),      // absolute cap anchor (never extended)
+            lastSeenAt: Date.now(),   // refreshed only while in the fork flow
         };
         ss.del(TASK_KEY);          // this tab left any previous fork flow
         stopForkMonitor();
         ss.set(PENDING_KEY, pending);
-        if (source === 'page') {
-            log('Fork page armed for URL-transition watch (stage A — no formal task, no 1h TTL yet):', upstream);
-        } else {
-            log('Fork creation intent recorded via', source,
-                '(stage A — no formal task, no 1h TTL yet):', upstream,
-                '— the 1h watch starts only when the target repository URL is confirmed');
-        }
+        log('Fork creation intent recorded via', source,
+            '(stage A — no formal task, no 1h TTL yet):', upstream,
+            '— the 1h watch starts only when the target repository URL is confirmed');
         startPendingWatch();
     }
 
-    // Page-state detection: being on a fork form page arms the lightweight
-    // URL-transition watch on its own, so a missed submit/click listener can
-    // still identify the later navigation (stage B additionally verifies the
-    // landing page really is a fork of this upstream). This creates pending
-    // state only — never a formal task, never the 1h TTL.
-    function armForkPageWatch() {
-        const upstream = forkUpstream();
-        if (!upstream) return;
-        if (ss.get(TASK_KEY)) return;   // a formal task is in flight; leave it alone
+    // Resume a REAL captured intent watch after SPA navigation / reload.
+    // Never arms pending from page state alone (no page-source fallback).
+    function resumeForkWatch() {
         const pending = readPending();
-        if (pending && freshPending(pending) && pending.upstream === upstream) {
+        if (pending && freshPending(pending)) {
             if (!monitor.running) startPendingWatch();
             else scheduleForkCheck();
-            return;
         }
-        // No pending yet, an expired one, or a different fork page (the user
-        // switched the fork source): arm fresh pending for THIS upstream.
-        recordForkIntent('page');
     }
 
     // Is the submitted form GitHub's fork form? Its action is the fork page
@@ -306,11 +393,11 @@
         if (label === CONFIG.createButtonText) recordForkIntent('click');
     }, true);
 
-    // GitHub navigations are SPA (Turbo/pjax) and do not re-inject the script,
-    // so re-check fork-page state on navigation events. The handler only arms
-    // the stage-A watch on fork pages and never creates tasks for any other page.
+    // GitHub navigations are SPA (Turbo/pjax) and do not re-inject the script.
+    // On navigation events only RESUME an already-captured real intent watch;
+    // never arm pending from page state alone (avoids the existing-fork misfire).
     for (const type of ['turbo:render', 'pjax:end']) {
-        document.addEventListener(type, () => armForkPageWatch(), true);
+        document.addEventListener(type, () => resumeForkWatch(), true);
     }
 
     // ---------------------------------------------------------------
@@ -468,11 +555,14 @@
         // 5. Double-check that the fork has actually finished: a repo-looking
         //    page can already be mounted while GitHub is still showing the
         //    "Forking <owner>/<repo>. It should only take a few seconds."
-        //    in-progress banner. Treat any such anchor as "still forking".
-        const forkInProgressText = (bodyText + ' ' + contentText).toLowerCase();
-        const forkAnchor = CONFIG.forkInProgressAnchors.find((anchor) => forkInProgressText.includes(anchor));
-        if (forkAnchor) {
-            return { complete: false, state: 'fork-in-progress', detail: `fork in-progress banner still present ("${forkAnchor}")` };
+        //    in-progress banner. Require the contextual banner phrase (both
+        //    halves together, see CONFIG.forkInProgressRe): plain body text
+        //    that merely contains the word "forking" (e.g. a README) or the
+        //    "few seconds" phrase alone must NOT block completion.
+        const forkInProgressText = `${bodyText} ${contentText}`;
+        const forkBanner = CONFIG.forkInProgressRe.exec(forkInProgressText);
+        if (forkBanner) {
+            return { complete: false, state: 'fork-in-progress', detail: `fork in-progress banner still present ("${normalize(forkBanner[0])}")` };
         }
 
         return { complete: true, state: 'complete-repo-page' };
@@ -537,16 +627,21 @@
             if (!ss.get(TASK_KEY)) stopForkMonitor();
             return null;
         }
-        // Still inside this upstream's fork flow (fork form, fork variants, or
-        // the upstream page a queued fork redirects back to): the user's wait
-        // is live, so the watch stays armed — stage A must never consume the
-        // completion TTL, and an idle-open fork page is not a stale record.
-        const here = location.pathname || '';
-        if (here === pending.upstream || here.startsWith(`${pending.upstream}/`)) {
-            if (now - pending.armedAt >= 1000) {
-                pending.armedAt = now;
-                ss.set(PENDING_KEY, pending);
-            }
+        // Absolute cap: a pending intent can never live forever, even while
+        // the tab keeps sitting in the fork flow.
+        if (now - pending.armedAt >= CONFIG.pendingMaxAge) {
+            ss.del(PENDING_KEY);
+            log('Fork URL watch reached its absolute maximum lifetime; pending state cleared (no task was ever created).');
+            stopForkMonitor();
+            return null;
+        }
+        // Still inside this upstream's fork flow: fork form for this upstream,
+        // or the upstream repo ROOT (the async/queued fork may redirect back
+        // there before landing on the new fork). Ordinary upstream subpages
+        // (issues/pulls/actions/blob…) are NOT in flow and never refresh this.
+        if (isInForkFlow(pending, location.pathname)) {
+            pending.lastSeenAt = now;
+            ss.set(PENDING_KEY, pending);
             if (monitor.lastState !== 'awaiting-target-url') {
                 monitor.lastState = 'awaiting-target-url';
                 log(`Stage A: watching for the fork target URL (currently ${location.pathname})`);
@@ -554,16 +649,20 @@
             return null;
         }
         // Away from the fork flow: the landing must be confirmed within the
-        // pending window (page identity may still be rendering), otherwise the
-        // intent is stale and the temporary state is dropped — no formal task
-        // was ever created, so nothing else needs cleaning up.
+        // away window (measured from the last time we saw the tab in flow),
+        // otherwise the intent is stale and the temporary state is dropped —
+        // no formal task was ever created, so nothing else needs cleaning up.
         if (!freshPending(pending, now)) {
             ss.del(PENDING_KEY);
             log('Fork URL watch expired before the browser navigated to a confirmed target repository URL; pending state cleared (no task was ever created).');
             stopForkMonitor();
             return null;
         }
-        if (confirmForkLanding(pending)) return promotePendingToTask(pending);
+        // Only REAL submit/click intents may ever promote. (No source:'page'
+        // pending is created anymore; keep the guard for old stored records.)
+        if (pending.source === 'submit' || pending.source === 'click') {
+            if (confirmForkLanding(pending)) return promotePendingToTask(pending);
+        }
         if (monitor.lastState !== 'unconfirmed-url') {
             monitor.lastState = 'unconfirmed-url';
             log(`Stage A: ${location.pathname} is not a confirmed fork of ${pending.upstream} (wrong path or unverified identity) — no formal task yet.`);
@@ -628,13 +727,22 @@
             abortForkTask(`Fork target ${task.owner}/${task.repo} is no longer confirmed (${result.state}); Actions tab will not open.`);
             return;
         }
-        // Consume the task before opening anything, so SPA re-renders and
-        // MutationObserver callbacks can never open a second Actions tab.
+        // Open the background Actions attempt BEFORE consuming the task, so a
+        // GM storage failure (writeAttempt returning false) leaves the task in
+        // place for a later retry instead of silently dropping it.
+        log(`Post-fork ${CONFIG.postForkReadyDelay}ms delay complete: opening Actions for ${task.owner}/${task.repo}`);
+        const opened = openActionsInBackground(task);
+        if (opened === 'storage-failed') {
+            // Keep task + monitor alive; the next monitor tick will retry.
+            monitor.lastState = 'open-storage-retry';
+            return;
+        }
+        // 'opened' or determinate 'open-failed' (failure already recorded):
+        // consume the task and stop the monitor so SPA re-renders / observer
+        // callbacks can never open a second Actions tab.
         ss.del(TASK_KEY);
         monitor.done = true;
         stopForkMonitor();
-        log(`Post-fork ${CONFIG.postForkReadyDelay}ms delay complete: opening Actions for ${task.owner}/${task.repo}`);
-        openActionsInBackground(task);
     }
 
     function checkForkTask() {
@@ -759,7 +867,10 @@
             return task.createdAt + CONFIG.taskTimeout;
         }
         const pending = readPending();
-        if (pending) return pending.armedAt + CONFIG.pendingTtl;
+        if (pending) {
+            const lastSeen = typeof pending.lastSeenAt === 'number' ? pending.lastSeenAt : pending.armedAt;
+            return Math.min(pending.armedAt + CONFIG.pendingMaxAge, lastSeen + CONFIG.pendingTtl);
+        }
         return 0;
     }
 
@@ -831,12 +942,19 @@
     function openActionsInBackground(task) {
         const attemptId = uuid();
         const base = `${task.owner}/${task.repo}`;
-        writeAttempt(attemptId, {
+        const recorded = writeAttempt(attemptId, {
             status: 'opening',
             repo: base,
             note: 'opened after fork redirect',
             clicked: false,   // set true if the enable button is actually clicked in Phase 3
         });
+        if (!recorded) {
+            // GM storage is unreliable: the cross-tab handshake cannot work.
+            // Do NOT pretend it started; callers may retry while the task is
+            // still present instead of silently losing the task.
+            log('GM attempt storage unavailable; background Actions attempt not started (will retry).');
+            return 'storage-failed';
+        }
         log(`Fork page reached: ${base} — opening Actions in a background tab.`);
 
         let tab = null;
@@ -850,8 +968,11 @@
             log('GM_openInTab threw:', error);
         }
         if (!tab) {
-            writeAttempt(attemptId, { status: 'failed', note: 'could not open background tab' });
-            return;
+            if (!writeAttempt(attemptId, { status: 'failed', note: 'could not open background tab' })) {
+                log('Could not persist the open-failure result either (GM storage unavailable).');
+            }
+            log('Could not open background Actions tab; attempt marked failed.');
+            return 'open-failed';
         }
 
         const closeTab = () => { try { tab.close(); } catch { /* ignore */ } };
@@ -884,7 +1005,9 @@
             }
         };
         try {
-            listenerId = GM_addValueChangeListener(ATTEMPTS_KEY, checkFinished) || 0;
+            if (typeof GM_addValueChangeListener === 'function') {
+                listenerId = GM_addValueChangeListener(ATTEMPTS_KEY, checkFinished) || 0;
+            }
         } catch { listenerId = 0; }
         poller = setInterval(checkFinished, 2000);
 
@@ -899,14 +1022,15 @@
                 closeTab();
             }
         }, CONFIG.pageTimeout + CONFIG.verifyTimeout + 15000);
+        return 'opened';
     }
 
     // A tab that reloads while a fork flow is still in progress resumes the
     // matching watch: a fresh formal task continues phase 2; a fresh pending
     // record continues stage A (and promotes immediately if this load already
-    // landed on the target URL). A tab that loads directly on a fork form page
-    // arms the URL-transition watch from page state even when no submit/click
-    // event was captured. Stale records are cleared, never carried forward.
+    // landed on the target URL). Reloading directly onto a fork form page with
+    // NO captured submit/click intent arms nothing — pending is never created
+    // from page state alone. Stale records are cleared, never carried forward.
     if (!(location.hash || '').startsWith(HASH_PREFIX)) {
         const savedTask = ss.get(TASK_KEY);
         const savedPending = readPending();
@@ -918,7 +1042,6 @@
         } else {
             if (savedTask && typeof savedTask === 'object') ss.del(TASK_KEY);
             if (savedPending && !freshPending(savedPending, now)) ss.del(PENDING_KEY);
-            armForkPageWatch();
             startPendingWatch();
         }
     }
@@ -985,7 +1108,10 @@
         const finish = (status, note, closeDelay) => {
             if (terminated) return;
             terminated = true;
-            writeAttempt(attemptId, { status, note });
+            const persisted = writeAttempt(attemptId, { status, note });
+            if (!persisted) {
+                log('Could not persist terminal attempt status (GM storage unavailable):', status);
+            }
             log(status, note || '');
             // deno-lint-ignore no-window no-window-prefix
             setTimeout(() => { try { window.close(); } catch { /* best effort */ } }, closeDelay);
@@ -1006,23 +1132,24 @@
 
             const reloadKey = `ghfaa:reloads:${attemptId}`;
             const deadline = Date.now() + CONFIG.pageTimeout;
-            let lastLen = -1;
+            let lastText = null;
             let stableTicks = 0;
 
             // Read the current page text/title/rendered-ness. A DOM read
-            // failure degrades to the empty reading (unknown) — it never
-            // throws out of the loop and never counts toward any success.
+            // failure degrades to domOk:false (unknown) — it never throws out
+            // of the loop and never counts toward any success.
             function readPageState() {
                 try {
                     const text = normalize(document.body && document.body.innerText);
                     const pageTitle = document.title || '';
                     return {
+                        domOk: true,
                         text,
                         pageTitle,
                         rendered: document.readyState === 'complete' && text.length > 200,
                     };
                 } catch {
-                    return { text: '', pageTitle: '', rendered: false };
+                    return { domOk: false, text: '', pageTitle: '', rendered: false };
                 }
             }
 
@@ -1034,33 +1161,65 @@
                 return here === expected || here.startsWith(`${expected}/`);
             };
 
-            // Track whether the rendered content is stable between readings
-            // (two consecutive polls with ~same text). Used only to avoid
-            // concluding from a single mid-render/DOM-churn snapshot.
-            function trackStability(reading) {
-                if (reading.rendered && Math.abs(reading.text.length - lastLen) <= 3) {
-                    stableTicks += 1;
-                } else {
+            const findButtonSafe = () => {
+                try { return findEnableButton(document); } catch { return null; }
+            };
+
+            // Stability uses the ACTUAL normalized text (not just its length):
+            // consecutive identical readings count as calm. `stable == 1` on the
+            // first rendered read, so pageStableReads:2 needs 2 consecutive
+            // identical polls (at real pollInterval 5s that is 10s — NOT the
+            // removed code's mislabelled "16 ticks ≈ 8s" which was 80s).
+            function noteStability(reading) {
+                if (!reading.rendered) {
+                    lastText = null;
                     stableTicks = 0;
+                    return 0;
                 }
-                lastLen = reading.text.length;
+                if (reading.text === lastText) stableTicks += 1;
+                else {
+                    lastText = reading.text;
+                    stableTicks = 1;
+                }
                 return stableTicks;
             }
 
-            // Limited post-click wait: after the click the page may navigate
-            // or re-render. Completion is a RENDERED expected Actions page
-            // with no pending-authorization banner and no clear error — NOT
-            // "the banner/button disappeared" alone (a loading or 404 page is
-            // not success). No backend permission verification is performed.
+            // Explicit page states (positive evidence only; no fabricated
+            // selectors — everything is text/title/readyState based):
+            //   'loading'               not readyState complete / DOM too small
+            //   'error'                 404 page or sign-in prompt
+            //   'authorization-required' the known disabled-workflows banner
+            //   'no-workflows'          rendered Actions page with explicit no-workflow text
+            //   'usable'                rendered Actions page with positive Actions UI markers
+            //   'unknown'               rendered but nothing above matches (never success)
+            function classifyActionsPage(reading, button) {
+                if (!reading.domOk) return 'unknown';
+                if (is404(reading)) return 'error';
+                if (CONFIG.signInTitleRe.test(reading.pageTitle)) return 'error';
+                if (!reading.rendered) return 'loading';
+                const lower = reading.text.toLowerCase();
+                if (lower.includes(CONFIG.warningText.toLowerCase())) return 'authorization-required';
+                // An enable-like button WITHOUT the known disabled banner is an
+                // unrecognized prompt: never click it and never claim success.
+                if (button) return 'unknown';
+                if (CONFIG.noWorkflowsRe.test(lower)) return 'no-workflows';
+                if (CONFIG.actionsReadyMarkers.some((marker) => lower.includes(marker))) return 'usable';
+                return 'unknown';
+            }
+
+            // Limited post-click wait: after the click the page must reach a
+            // POSITIVELY-identified usable Actions state (or explicit no-workflows)
+            // with stable text — not merely "the banner/button disappeared".
             //   clear completion -> 'done'
-            //   clear failure    -> 'failed' (404 / navigated away / prompt persists)
+            //   clear failure    -> 'failed' (404 / navigated away / prompt persists / error)
             //   still loading    -> wait up to verifyTimeout
             //   unrecognizable   -> 'unknown' (never fake success)
             async function waitForPostClickOutcome() {
                 const verifyDeadline = Date.now() + CONFIG.verifyTimeout;
-                let verifyLastLen = -1;
+                let verifyLastText = null;
                 let verifyStable = 0;
                 let lastReading = null;
+                let lastState = 'unknown';
                 while (!terminated && !disposed && Date.now() < verifyDeadline) {
                     await sleep(CONFIG.pollInterval);
                     if (terminated || disposed) return;
@@ -1074,37 +1233,41 @@
                         finish('failed', 'enable button clicked, but the page went to 404', 4000);
                         return;
                     }
-                    if (!reading.rendered) {   // still loading: limited wait
-                        verifyStable = 0;
-                        verifyLastLen = reading.text.length;
-                        continue;
-                    }
-                    if (reading.text.includes(CONFIG.warningText)) {
-                        // Still showing the authorization prompt: not complete.
-                        // Keep waiting (limited), never report success.
-                        verifyStable = 0;
-                        verifyLastLen = reading.text.length;
-                        continue;
-                    }
-                    if (Math.abs(reading.text.length - verifyLastLen) <= 3) {
-                        verifyStable += 1;
-                    } else {
-                        verifyStable = 0;
-                    }
-                    verifyLastLen = reading.text.length;
-                    if (verifyStable >= 1) {
-                        // Rendered expected Actions page, no prompt, no error.
-                        finish('done', 'workflows enabled', 2500);
+                    if (CONFIG.signInTitleRe.test(reading.pageTitle)) {
+                        finish('failed', 'enable button clicked, but the page became a sign-in/error page', 4000);
                         return;
                     }
+                    const button2 = findButtonSafe();
+                    const state2 = classifyActionsPage(reading, button2);
+                    lastState = state2;
+                    if (state2 === 'usable' || state2 === 'no-workflows') {
+                        if (reading.text === verifyLastText) verifyStable += 1;
+                        else {
+                            verifyLastText = reading.text;
+                            verifyStable = 1;
+                        }
+                        if (verifyStable >= CONFIG.pageStableReads) {
+                            finish('done',
+                                state2 === 'no-workflows'
+                                    ? 'workflows enabled (Actions page shows no workflows)'
+                                    : 'workflows enabled (Actions page rendered normally)',
+                                2500);
+                            return;
+                        }
+                    } else {
+                        verifyStable = 0;
+                        verifyLastText = reading.text;
+                    }
+                    // loading / authorization-required / unknown -> keep waiting (bounded).
                 }
                 if (terminated || disposed) return;
-                if (lastReading && lastReading.rendered && lastReading.text.includes(CONFIG.warningText)) {
+                if (lastState === 'authorization-required'
+                    || (lastReading && lastReading.text.toLowerCase().includes(CONFIG.warningText.toLowerCase()))) {
                     finish('failed', 'enable button clicked, but the warning never went away', 4000);
                     return;
                 }
                 finish('unknown',
-                    'enable button clicked, but the page state was not recognizable (still loading or churning)',
+                    'enable button clicked, but the page did not reach a confirmed usable Actions state',
                     4000);
             }
 
@@ -1135,14 +1298,21 @@
                     return;
                 }
 
-                const stable = trackStability(reading);
+                const button = findButtonSafe();
+                const pageState = classifyActionsPage(reading, button);
+                const stable = noteStability(reading);
 
-                // 2.2 Found the authorization button: click ONCE, record that
-                // the click actually ran, then wait for navigation/render.
-                let button = null;
-                try { button = findEnableButton(document); } catch { button = null; }
-                if (button) {
-                    log('Found the official enable button; clicking it.');
+                if (pageState === 'error') {
+                    finish('failed', 'Actions page is an error/sign-in page', 3000);
+                    return;
+                }
+
+                // Confirm the page really shows the disabled-workflows state
+                // (known banner + official button) and is stable BEFORE clicking.
+                if (pageState === 'authorization-required') {
+                    if (!button) continue;               // prompt without a button: never guess
+                    if (stable < CONFIG.pageStableReads) continue;
+                    log('Found the official enable button on a stable disabled-workflows page; clicking it.');
                     try {
                         button.click();
                     } catch (error) {
@@ -1155,21 +1325,19 @@
                     return;
                 }
 
-                // 2.1 No authorization button present.
-                if (reading.rendered) {
-                    if (reading.text.includes(CONFIG.warningText)) {
-                        // Explicit "enable workflows" prompt is visible but no
-                        // button is available yet: never misjudge this as done.
-                        continue;
-                    }
-                    if (stable >= 1) {
-                        finish('no-action-needed',
-                            'no authorization button on the Actions page; nothing to do',
-                            2500);
-                        return;
-                    }
+                // Positive usable / explicit no-workflows page with no button to
+                // press: nothing for the script to do (NOT a failure, not a
+                // backend "enabled" claim).
+                if ((pageState === 'usable' || pageState === 'no-workflows')
+                    && stable >= CONFIG.pageStableReads) {
+                    finish('no-action-needed',
+                        pageState === 'no-workflows'
+                            ? 'no workflows on the Actions page; nothing to do'
+                            : 'no authorization button on a rendered Actions page; nothing to do',
+                        2500);
+                    return;
                 }
-                // Still loading / not yet stable -> keep detecting (pageTimeout bounds it).
+                // loading / unknown / not yet stable -> keep detecting (pageTimeout bounds it).
             }
 
             if (!terminated && !disposed) {

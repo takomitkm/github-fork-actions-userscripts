@@ -18,11 +18,17 @@ const srcRaw = readFileSync(
 // Compress the timers so the harness finishes in seconds.
 const src = srcRaw
   .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
-  .replace('pendingTtl: 30 * 60 * 1000,', 'pendingTtl: 4000,')
+  .replace('pendingTtl: 5 * 60 * 1000,', 'pendingTtl: 4000,')
+  .replace('pendingMaxAge: 15 * 60 * 1000,', 'pendingMaxAge: 20000,')
   .replace('pollInterval: 5000,', 'pollInterval: 20,')
   .replace('postForkReadyDelay: 5000,', 'postForkReadyDelay: 30,')
   .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
-if (src === srcRaw) throw new Error('smoke: CONFIG replace failed (script changed?)');
+if (src === srcRaw
+  || !src.includes('pendingTtl: 4000,')
+  || !src.includes('pendingMaxAge: 20000,')
+  || !src.includes('postForkReadyDelay: 30,')) {
+  throw new Error('smoke: CONFIG replace failed (script changed?)');
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -175,11 +181,10 @@ function fireCreateForkClick() {
 // ---- boot (Phase 1 + 2; hash empty so Phase 3 stays dormant) ----
 (0, eval)(src);
 
-// A. the fork page itself arms only stage A: no formal task, no 1h TTL
-const armed = JSON.parse(ssMap.get('ghfaa:pending'));
-check('fork page arms stage-A pending state only (upstream; no owner/repo guess)',
-  armed && armed.upstream === '/up/r1' && armed.source === 'page');
-check('opening the fork page creates NO formal task', !ssMap.has('ghfaa:task'));
+// A. merely opening the fork page arms NOTHING (no page-source pending):
+//    a real Create fork click/submit is required.
+check('opening the fork page alone creates NO pending and NO formal task',
+  !ssMap.has('ghfaa:pending') && !ssMap.has('ghfaa:task'));
 
 // A2. intent recording on the fork page: still stage A only
 path = '/up/r1/fork';
@@ -243,7 +248,7 @@ check('intent consumed (SPA re-render safe)', !ssMap.has('ghfaa:task'));
 const attemptId = openedTabs[0].url.split('#ghfaa=')[1];
 hash = `#ghfaa=${attemptId}`;
 path = '/me/r1/actions';
-bodyText = "Workflows aren't being run on this forked repository things";
+bodyText = "Workflows aren't being run on this forked repository " + 'z'.repeat(220);
 btns = [{
   textContent: 'I understand my workflows, go ahead and enable them',
   disabled: false,
@@ -251,11 +256,10 @@ btns = [{
   getClientRects: () => [{}],
   click() {
     clicked = true;
-    // The page must reach a fully rendered, calm, banner-free state before
-    // the flow reports success — a short stub text is NOT enough (absence of
-    // the banner alone never proves Actions is usable), so the post-click
-    // text is padded past the render threshold like a real Actions page.
-    bodyText = 'Workflows page without any banner anymore and plenty of other text to look settled '
+    btns = [];   // official button is removed by the post-click render
+    // The page must reach a POSITIVELY identified usable Actions state
+    // (stable rendered text with real Actions UI markers) before success.
+    bodyText = 'All workflows Workflow runs · GitHub — Actions page rendered normally '
       + '— commit history, workflow runs list, usage charts and navigation fill the rest of the page. '
       + 'x'.repeat(120);
   },

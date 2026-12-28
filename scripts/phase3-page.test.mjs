@@ -25,13 +25,13 @@ const srcRaw = readFileSync(
 
 // Compress the timers so the suite finishes in a few seconds.
 //   pageTimeout    90s -> 1200ms
-//   verifyTimeout  20s -> 600ms   (limited post-click wait)
+//   verifyTimeout  30s -> 600ms   (limited post-click wait)
 //   pollInterval    5s -> 10ms
 //   reload delay    3s -> 30ms
 //   finish close window delay -> 40ms
 const src = srcRaw
   .replace('pageTimeout: 90 * 1000,', 'pageTimeout: 1200,')
-  .replace('verifyTimeout: 20 * 1000,', 'verifyTimeout: 600,')
+  .replace('verifyTimeout: 30 * 1000,', 'verifyTimeout: 600,')
   .replace('pollInterval: 5000,', 'pollInterval: 10,')
   .replace('location.reload(), 3000', 'location.reload(), 30')
   .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)')
@@ -59,7 +59,11 @@ function check(name, cond) {
   if (!cond) failures += 1;
 }
 
-const CALM_NO_BANNER = 'Actions page fully rendered ' + 'x'.repeat(220);
+// Positive Actions-page evidence (markers observed on a real public Actions
+// page); no banner / no enable button.
+const CALM_NO_BANNER = 'All workflows Workflow runs · GitHub Actions page fully rendered ' + 'x'.repeat(220);
+const NO_WORKFLOWS_PAGE = 'This repository does not have any workflows yet. '
+  + 'All workflows Workflow runs Actions page rendered ' + 'y'.repeat(220);
 const BANNER_PAGE = WARNING + ' ' + 'z'.repeat(220);
 
 function createPageEnv(opts = {}) {
@@ -194,6 +198,7 @@ function createPageEnv(opts = {}) {
   return {
     state,
     gm,
+    ctx,
     writes,
     timers,
     run() { vm.runInContext(src, ctx); },
@@ -254,10 +259,13 @@ function makeEnableButton(env, on) {
 // ---------------------------------------------------------------------------
 {
   const env = createPageEnv({ text: BANNER_PAGE });
-  env.state.buttons = makeEnableButton(env, (st) => { st.text = CALM_NO_BANNER; });
+  env.state.buttons = makeEnableButton(env, (st) => {
+    st.text = CALM_NO_BANNER;
+    st.buttons = [];   // button removed after the click, as on the real page
+  });
   try {
     env.run();
-    await sleep(250);
+    await sleep(500);
     const rec = env.attempt();
     check('click: button clicked exactly once', env.state.clicks === 1);
     check('click: click recorded in attempt record', rec && rec.clicked === true);
@@ -319,15 +327,16 @@ function makeEnableButton(env, on) {
   env.state.buttons = makeEnableButton(env, (st) => {
     st.text = CALM_NO_BANNER;
     st.readyState = 'loading';   // banner gone, but page not rendered yet
+    st.buttons = [];
   });
   try {
     env.run();
-    await sleep(200);
+    await sleep(250);
     const mid = env.attempt();
     check('banner gone + still loading: not prematurely done',
       mid && mid.status === 'opening' && env.terminalWrites() === 0);
     env.state.readyState = 'complete';
-    await sleep(150);
+    await sleep(300);
     const rec = env.attempt();
     check('banner gone + page renders: done', rec && rec.status === 'done');
   } finally {
@@ -488,6 +497,143 @@ function makeEnableButton(env, on) {
     const rec = env.attempt();
     check('banner without button timeout: unrecognizable -> unknown (not done)',
       rec && rec.status === 'unknown' && !env.everWrote('done'));
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 13. New positive-evidence / regression cases (item 9.1).
+// ---------------------------------------------------------------------------
+// 13a. Explicit no-workflows Actions page -> no-action-needed (not failure).
+{
+  const env = createPageEnv({ text: NO_WORKFLOWS_PAGE });
+  try {
+    env.run();
+    await sleep(400);
+    const rec = env.attempt();
+    check('no-workflows page: no-action-needed', rec && rec.status === 'no-action-needed'
+      && /no workflows/.test(rec.note || ''));
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 13b. Click -> banner gone + rendered text with NO positive Actions marker:
+//      must NOT be success; ends unknown at verifyTimeout.
+{
+  const env = createPageEnv({ text: BANNER_PAGE });
+  env.state.buttons = makeEnableButton(env, (st) => {
+    st.text = 'Rendered page without warning but without any Actions markers ' + 'q'.repeat(220);
+    st.buttons = [];
+  });
+  try {
+    env.run();
+    await sleep(900);
+    const rec = env.attempt();
+    check('click -> banner gone but no positive Actions evidence: unknown (not done)',
+      rec && rec.status === 'unknown' && !env.everWrote('done'));
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 13c. Enable button visible WITHOUT the known disabled banner -> not clicked,
+//      not success (unrecognized prompt) -> unknown at timeout.
+{
+  const env = createPageEnv({ text: CALM_NO_BANNER });
+  env.state.buttons = makeEnableButton(env, () => {});
+  try {
+    env.run();
+    await sleep(1400);
+    const rec = env.attempt();
+    check('button without disabled banner: not clicked', env.state.clicks === 0);
+    check('button without disabled banner: unknown (not done/no-action-needed)',
+      rec && rec.status === 'unknown' && !env.everWrote('done'));
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 13d. Unrelated button is ignored; a normal usable page ends no-action-needed.
+{
+  const env = createPageEnv({ text: CALM_NO_BANNER });
+  env.state.buttons = [{
+    textContent: 'Watch repository',
+    disabled: false,
+    getAttribute: () => null,
+    getClientRects: () => [{}],
+    click() { env.state.clicks += 1; },
+  }];
+  try {
+    env.run();
+    await sleep(400);
+    const rec = env.attempt();
+    check('unrelated button: not clicked', env.state.clicks === 0);
+    check('unrelated button: normal usable page -> no-action-needed',
+      rec && rec.status === 'no-action-needed');
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 13e. Sign-in page is a clear error state -> failed, never done.
+{
+  const env = createPageEnv({ text: 'Sign in to GitHub ' + 's'.repeat(220), title: 'Sign in to GitHub · GitHub' });
+  try {
+    env.run();
+    await sleep(200);
+    const rec = env.attempt();
+    check('sign-in page: clear failure, not done', rec && rec.status === 'failed'
+      && !env.everWrote('done'));
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 13f. Click removes the button but the disabled banner remains (first-time
+//     authorization not completed) -> failed at verifyTimeout, never done.
+{
+  const env = createPageEnv({ text: BANNER_PAGE });
+  env.state.buttons = makeEnableButton(env, (st) => { st.buttons = []; });
+  try {
+    env.run();
+    await sleep(900);
+    const rec = env.attempt();
+    check('click -> button gone but banner still pending: failed (not done)',
+      rec && rec.status === 'failed' && /warning never went away/.test(rec.note || '')
+      && !env.everWrote('done'));
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 13g. GM storage write throws on terminal result: must not crash and must not
+//      pretend success was persisted (attempt record stays opening, not done).
+{
+  const env = createPageEnv({ text: CALM_NO_BANNER });
+  env.ctx.GM_setValue = () => { throw new Error('storage down'); };
+  try {
+    env.run();
+    await sleep(300);
+    const rec = env.attempt();
+    check('GM write failure: no crash and no fake persisted done',
+      rec && rec.status === 'opening');
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 13h. Corrupt attempt map at tab start: readAttempts tolerates it, tab does nothing.
+{
+  const env = createPageEnv({ text: CALM_NO_BANNER });
+  env.gm.set('ghfaa:attempts', 'corrupted-not-an-object');
+  try {
+    env.run();
+    await sleep(150);
+    const map = env.gm.get('ghfaa:attempts');
+    check('corrupt attempt map: tolerated, no terminal result written',
+      map === 'corrupted-not-an-object' && env.terminalWrites() === 0);
   } finally {
     env.timers.cleanup();
   }
