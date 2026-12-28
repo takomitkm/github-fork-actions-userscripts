@@ -34,6 +34,7 @@ const src = srcRaw
   .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
   .replace('pendingTtl: 30 * 60 * 1000,', 'pendingTtl: 2000,')
   .replace('pollInterval: 5000,', 'pollInterval: 20,')
+  .replace('postForkReadyDelay: 5000,', 'postForkReadyDelay: 30,')
   .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
 if (src === srcRaw) throw new Error('fork-completion: CONFIG replace failed (script changed?)');
 
@@ -1156,6 +1157,124 @@ await withEnv(notFoundPage, async () => {
     env10.timers.cleanup();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 11. Post-fork completion delay (CONFIG.postForkReadyDelay, ms).
+//     Stages are distinct: fork creation wait -> completion confirmation ->
+//     EXTRA delay -> open Actions. The default config value is 5000ms; tests
+//     compress it and verify the timing relation, not just the config value.
+// ---------------------------------------------------------------------------
+check('post-fork delay: production config is 5000ms (explicit ms config item)',
+  /postForkReadyDelay:\s*5000\s*,/.test(srcRaw));
+
+function makeDelaySrc(delayMs, taskTimeoutMs = 5000) {
+  const s = srcRaw
+    .replace('taskTimeout: 60 * 60 * 1000,', `taskTimeout: ${taskTimeoutMs},`)
+    .replace('pendingTtl: 30 * 60 * 1000,', 'pendingTtl: 5000,')
+    .replace('pollInterval: 5000,', 'pollInterval: 20,')
+    .replace('postForkReadyDelay: 5000,', `postForkReadyDelay: ${delayMs},`)
+    .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
+  if (!s.includes(`postForkReadyDelay: ${delayMs},`) || !s.includes(`taskTimeout: ${taskTimeoutMs},`)) {
+    throw new Error('makeDelaySrc: config replace failed');
+  }
+  return s;
+}
+
+// 11a. The delay starts only at fork completion confirmation — not at task
+//      creation / URL appearance — and repeated DOM mutations don't reset it
+//      or open twice.
+{
+  const delay = 150;
+  const delaySrc = makeDelaySrc(delay);
+  const page = completeRepoPage({
+    bodyText: `${NWO} Forking ${NWO}. It should only take a few seconds. Files README Actions`,
+  });
+  const env = createEnv(page, delaySrc);
+  try {
+    seedTask(env, { id: 'd11a', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+    env.run();
+    await sleep(250);   // > delay, but fork still in progress -> must NOT open
+    check('delay: no Actions tab while fork creation still in progress (even past delay window)',
+      env.openedTabs.length === 0);
+    check('delay: forkConfirmedAt not set before fork completion confirmed',
+      env.getTask() && !env.getTask().forkConfirmedAt);
+
+    page.state.bodyText = `${NWO} Files README Actions`;
+    page.mutate();      // now complete -> confirmation starts the delay
+    const tConfirm = Date.now();
+    await sleep(60);    // 60ms < 150ms delay
+    check('delay: not opened before the full post-confirmation delay elapsed',
+      env.openedTabs.length === 0);
+    page.mutate();
+    page.mutate();      // churn during the delay must not re-time / open early
+    await sleep(160);   // total ~220ms > 150ms delay
+    check('delay: Actions tab opened after the delay elapsed', env.openedTabs.length === 1);
+    check('delay: opening happened at least postForkReadyDelay after confirmation',
+      Date.now() - tConfirm >= delay);
+    page.mutate();
+    await sleep(80);
+    check('delay: only one Actions tab opened for the task', env.openedTabs.length === 1);
+    check('delay: task consumed after opening', !env.ssMap.has('ghfaa:task'));
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 11b. Task cancelled (removed from sessionStorage) during the delay -> no open.
+{
+  const page = completeRepoPage();
+  const env = createEnv(page, makeDelaySrc(200));
+  try {
+    seedTask(env, { id: 'd11b', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+    env.run();
+    await sleep(20);
+    check('cancel during delay: forkConfirmedAt was set', env.getTask() && env.getTask().forkConfirmedAt);
+    env.ssMap.delete('ghfaa:task');
+    page.mutate();
+    await sleep(300);   // past the delay
+    check('cancel during delay: Actions tab never opened', env.openedTabs.length === 0);
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 11c. Identity verification fails during the delay -> no open, task cleared.
+{
+  const page = completeRepoPage();
+  const env = createEnv(page, makeDelaySrc(200));
+  try {
+    seedTask(env, { id: 'd11c', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+    env.run();
+    await sleep(20);
+    check('identity fail during delay: forkConfirmedAt was set', env.getTask() && env.getTask().forkConfirmedAt);
+    page.state.metas = forkIdentityMetas('someone-else/other');
+    page.mutate();
+    await sleep(300);   // past the delay
+    check('identity fail during delay: Actions tab never opened', env.openedTabs.length === 0);
+    check('identity fail during delay: task cleared', !env.ssMap.has('ghfaa:task'));
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
+// 11d. Task expires during the delay -> no open.
+{
+  const delay = 400;
+  const timeout = 150;
+  const page = completeRepoPage();
+  const env = createEnv(page, makeDelaySrc(delay, timeout));
+  try {
+    seedTask(env, { id: 'd11d', upstream: `/${UPSTREAM}`, owner: OWNER, repo: REPO, targetResolved: true, createdAt: Date.now() });
+    env.run();
+    await sleep(20);
+    check('expiry during delay: forkConfirmedAt was set', env.getTask() && env.getTask().forkConfirmedAt);
+    await sleep(500);   // past taskTimeout and delay
+    check('expiry during delay: Actions tab never opened', env.openedTabs.length === 0);
+    check('expiry during delay: task cleared', !env.ssMap.has('ghfaa:task'));
+  } finally {
+    env.timers.cleanup();
+  }
+}
 
 console.log(failures === 0 ? 'FORK COMPLETION: PASS' : `FORK COMPLETION: FAIL (${failures} failure(s))`);
 if (typeof Deno !== 'undefined') Deno.exit(failures ? 1 : 0);

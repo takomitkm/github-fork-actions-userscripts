@@ -20,6 +20,7 @@ const src = srcRaw
   .replace('taskTimeout: 60 * 60 * 1000,', 'taskTimeout: 500,')
   .replace('pendingTtl: 30 * 60 * 1000,', 'pendingTtl: 4000,')
   .replace('pollInterval: 5000,', 'pollInterval: 20,')
+  .replace('postForkReadyDelay: 5000,', 'postForkReadyDelay: 30,')
   .replace('setInterval(checkFinished, 2000)', 'setInterval(checkFinished, 20)');
 if (src === srcRaw) throw new Error('smoke: CONFIG replace failed (script changed?)');
 
@@ -250,7 +251,13 @@ btns = [{
   getClientRects: () => [{}],
   click() {
     clicked = true;
-    bodyText = 'Workflows page without any banner anymore and plenty of other text to look settled';
+    // The page must reach a fully rendered, calm, banner-free state before
+    // the flow reports success — a short stub text is NOT enough (absence of
+    // the banner alone never proves Actions is usable), so the post-click
+    // text is padded past the render threshold like a real Actions page.
+    bodyText = 'Workflows page without any banner anymore and plenty of other text to look settled '
+      + '— commit history, workflow runs list, usage charts and navigation fill the rest of the page. '
+      + 'x'.repeat(120);
   },
 }];
 (0, eval)(src);

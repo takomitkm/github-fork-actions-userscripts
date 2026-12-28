@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GitHub - Auto Enable Actions After Fork
 // @namespace    https://github.com/takomitkm
-// @version      3.5.0
-// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (the 1-hour window starts only once the browser has actually landed on the target repository URL), opens its Actions page in a background tab (active:false), then confirms the Actions-enabled state with a parallel double probe — REST GET /repos/{owner}/{repo}/actions/permissions over the current browser session OR-combined with the Actions page itself — and otherwise auto-clicks the official "enable workflows" button, then closes the tab. Never intercepts the fork itself. Works for every repository.
+// @version      3.6.0
+// @description  After you click "Create fork", waits until the new fork is a complete GitHub repository page AND the "Forking ... It should only take a few seconds" banner is gone (the 1-hour window starts only once the browser has actually landed on the target repository URL), then waits an extra postForkReadyDelay (5000ms) after that confirmation before opening the fork's Actions page in a background tab (active:false). On the Actions page: if the official "enable workflows" button is present it clicks it once and waits for the page to settle (no backend verification); if there is no authorization button it finishes as no-action-needed. Never intercepts the fork itself. Works for every repository.
 // @author       takomitkm
 // @match        https://github.com/*
 // @exclude      https://github.com/settings/*
@@ -13,8 +13,6 @@
 // @grant        GM_getValue
 // @grant        GM_addValueChangeListener
 // @grant        GM_removeValueChangeListener
-// @grant        GM_xmlhttpRequest
-// @connect      api.github.com
 // @icon         https://github.githubassets.com/favicons/favicon.svg
 // @license      Apache-2.0
 // @homepageURL  https://github.com/takomitkm/github-fork-actions-userscripts
@@ -61,44 +59,38 @@
  *            the target-URL confirmation) verify the landed page. URL +
  *            owner/repo are necessary but NOT sufficient: GitHub can already
  *            show /OWNER/REPO while the tab still displays the fork-creation
- *            flow. The task fires only when the current document
+ *            flow. Fork creation is CONFIRMED only when the current document
  *            is a complete GitHub repository home page (repository route meta,
  *            repository shell + navigation + rendered repo content, identity
  *            meta matching the resolved owner/repo) AND the fork form /
  *            fork-progress UI is gone AND the "Forking <owner>/<repo>. It
  *            should only take a few seconds." in-progress banner is no longer
  *            present. Three consecutive 404s on the target repo also abort.
- *            The task is consumed immediately (SPA-safe), then the fork's
- *            Actions page opens in a background tab (GM_openInTab, active:false)
- *            with an attempt id in the URL hash. Works while the tab is hidden.
+ *            Stages stay distinct: fork creation wait -> fork completion
+ *            confirmation -> EXTRA postForkReadyDelay (5000ms, starts only at
+ *            confirmation, not at URL appearance / earlier waiting) -> open
+ *            the Actions tab -> Phase 3 interaction. The task is consumed only
+ *            when the Actions tab opens (SPA-safe), and the delay is armed at
+ *            most once per task; cancellation / expiry / identity failure
+ *            during the delay prevents opening. Works while the tab is hidden.
  *
- *   Phase 3  The background tab waits for the "Workflows aren't being run on
- *            this forked repository" banner, clicks the official enable
- *            button (located by label text or the Primer tooltip-host
- *            pattern), verifies the banner disappears, reports the result
- *            through GM storage, and gets closed by the opener tab.
- *            On every poll tick it also runs an Actions-enabled double probe
- *            with OR logic: (a) API probe — GET
- *            /repos/{owner}/{repo}/actions/permissions over the current
- *            browser session via GM_xmlhttpRequest (no PAT; 2xx enabled===true
- *            -> enabled, 2xx enabled===false -> disabled, 401/403/404/timeout/
- *            parse errors -> unknown; verified 2026-12-27: api.github.com is
- *            CSP/CORS-reachable from github.com pages, but GitHub's _gh_sess
- *            cookie is host-only to github.com, so today the endpoint answers
- *            401 even for public repos — the probe degrades to unknown, which
- *            the OR logic absorbs); (b) page probe — the banner evidence
- *            itself, reusing the existing detection (banner text present ->
- *            disabled; settled + calm without banner -> enabled; transitional
- *            states -> unknown; absence of the banner alone is NEVER enabled).
- *            If either probe confirms enabled, the attempt finishes at once;
- *            one probe's disabled/unknown can never override the other's
- *            enabled. Only when both say disabled does the enable-button flow
- *            run. Probes are parallel (the DOM loop never awaits the API
- *            request), one API request is in flight at a time, and results
- *            arriving after termination are dropped — nothing is recreated,
- *            no listener/poller/timer survives a finished attempt (the opener
- *            tab tears its poller, value-change listener and watchdog down
- *            the same way when the attempt record settles).
+ *   Phase 3  Browser interaction ONLY — no API, no backend permission
+ *            verification. The background tab follows the Actions page:
+ *              - no authorization button (page rendered) -> finish as
+ *                'no-action-needed' (not a failure)
+ *              - official enable button present -> click ONCE (record
+ *                clicked:true), then wait a limited time for navigation /
+ *                render: rendered Actions page without the pending-auth
+ *                banner and without a clear error -> 'done'; 404 / navigated
+ *                away / prompt still shown -> 'failed'; still loading or
+ *                unrecognizable -> 'unknown' (never fake success)
+ *              - 404 page -> reload up to maxReloads, then fail
+ *            The banner/button disappearing alone is never treated as
+ *            success (a loading or error page is not success), but no extra
+ *            backend permission check is made after the click either.
+ *            finish() is idempotent; 'done', 'failed', 'no-action-needed' and
+ *            'unknown' are all terminal; `terminated` / `disposed` make late
+ *            results no-ops; `disposed` covers the reload handoff.
  *
  * Storage layout:
  *   sessionStorage "ghfaa:pending"  — stage-A fork intent + URL watch state (dies with the tab)
@@ -129,8 +121,9 @@
 
         taskTimeout: 60 * 60 * 1000,  // target URL confirmed -> complete repository page must appear within this (1h)
         pendingTtl: 30 * 60 * 1000,   // stage A only: how long a fork-page intent stays valid while waiting for the navigation (NOT the 1h completion clock)
-        pageTimeout: 90 * 1000,       // background tab: time to find the banner / settle
-        verifyTimeout: 20 * 1000,     // after clicking enable: time to confirm banner gone
+        pageTimeout: 90 * 1000,       // background tab: time to find the action UI / settle
+        verifyTimeout: 20 * 1000,     // after clicking enable: limited wait for the page to navigate/render into its post-click state
+        postForkReadyDelay: 5000,     // ms of EXTRA wait AFTER fork completion is confirmed, BEFORE opening the Actions tab (starts only at completion confirmation)
         attemptTTL: 15 * 60 * 1000,   // GM attempt records older than this get pruned
         pollInterval: 5000,           // fallback poll starts at 5s; MutationObserver drives the fast path
         pollBackoff: [                // for long forks, back off the fallback poll
@@ -141,13 +134,18 @@
         ],
         maxNotFound: 3,               // abort after this many consecutive 404 checks on the target repo
         maxReloads: 2,                // reloads allowed when the Actions page 404s
-        apiProbeTimeout: 8000,        // per-request cap for the Actions-enabled API probe
     };
 
     const TASK_KEY = 'ghfaa:task';
     const PENDING_KEY = 'ghfaa:pending';
     const ATTEMPTS_KEY = 'ghfaa:attempts';
     const HASH_PREFIX = '#ghfaa=';
+    // Attempt statuses that end the background tab's work. 'no-action-needed'
+    // (normal page without the enable button) and 'unknown' (state could not
+    // be recognised) are terminal too, so the opener stops polling and the
+    // watchdog does not overwrite them with a fake failure.
+    const TERMINAL_STATUSES = new Set(['done', 'failed', 'no-action-needed', 'unknown']);
+    const isTerminalStatus = (status) => TERMINAL_STATUSES.has(status);
 
     const log = (...args) => console.info('[Fork Auto Actions]', ...args);
     const normalize = (text) => (text || '').replace(/\s+/g, ' ').trim();
@@ -334,6 +332,7 @@
         observer: null,
         pollTimer: 0,
         expiryTimer: 0,
+        openTimer: 0,
         listeners: [],
         running: false,
         done: false,
@@ -579,6 +578,65 @@
         stopForkMonitor();
     }
 
+    // -----------------------------------------------------------------
+    // Post-fork completion delay (CONFIG.postForkReadyDelay, in ms).
+    // The stages are deliberately distinct — never merged into one timeout:
+    //   1. fork creation wait          — stage A/B + monitor until complete repo page
+    //   2. fork completion confirmed   — inspectRepositoryPage.complete === true;
+    //                                    recorded as task.forkConfirmedAt = now
+    //   3. post-completion delay       — task.forkConfirmedAt + postForkReadyDelay;
+    //                                    nothing opens before this exact moment
+    //   4. open the Actions tab        — openActionsInBackground(task)
+    //   5. Phase 3 page interaction    — the background tab's own state machine
+    // The wait is armed at most once per task (monitor.openTimer guard), and
+    // it is an EXTRA wait: it does not shorten or consume the 1h taskTimeout.
+    // -----------------------------------------------------------------
+    function armPostReadyOpen(task) {
+        if (monitor.openTimer) return;   // one wait per task; never duplicate
+        const dueAt = Number(task.forkConfirmedAt) + CONFIG.postForkReadyDelay;
+        const delay = Math.max(0, dueAt - Date.now());
+        monitor.openTimer = setTimeout(() => {
+            monitor.openTimer = 0;
+            completePostReadyOpen(task.id);
+        }, delay);
+    }
+
+    function completePostReadyOpen(taskId) {
+        if (!monitor.running || monitor.done) return;
+        const task = ss.get(TASK_KEY);
+        if (!task || typeof task !== 'object' || task.id !== taskId) {
+            // Task cancelled/cleared during the delay: never open Actions.
+            log('Post-fork wait cancelled: task no longer present; Actions tab will not open.');
+            stopForkMonitor();
+            return;
+        }
+        const now = Date.now();
+        if (typeof task.createdAt !== 'number' || now - task.createdAt >= CONFIG.taskTimeout) {
+            abortForkTask('Fork task expired during the post-completion wait; task cleared.');
+            return;
+        }
+        const dueAt = Number(task.forkConfirmedAt) + CONFIG.postForkReadyDelay;
+        if (now < dueAt) {   // never open early (clock granularity / early call)
+            armPostReadyOpen(task);
+            return;
+        }
+        // Re-validate identity at the moment of opening: if the page is no
+        // longer the confirmed fork (navigated away / identity mismatch),
+        // do not open the Actions tab.
+        const result = inspectRepositoryPage(task);
+        if (!result.complete) {
+            abortForkTask(`Fork target ${task.owner}/${task.repo} is no longer confirmed (${result.state}); Actions tab will not open.`);
+            return;
+        }
+        // Consume the task before opening anything, so SPA re-renders and
+        // MutationObserver callbacks can never open a second Actions tab.
+        ss.del(TASK_KEY);
+        monitor.done = true;
+        stopForkMonitor();
+        log(`Post-fork ${CONFIG.postForkReadyDelay}ms delay complete: opening Actions for ${task.owner}/${task.repo}`);
+        openActionsInBackground(task);
+    }
+
     function checkForkTask() {
         if (!monitor.running || monitor.done) return;
         const now = Date.now();
@@ -617,13 +675,23 @@
             return;
         }
 
-        // Consume the task before opening anything, so SPA re-renders and
-        // MutationObserver callbacks can never open a second Actions tab.
-        ss.del(TASK_KEY);
-        monitor.done = true;
-        stopForkMonitor();
-        log(`Complete repository page confirmed: ${task.owner}/${task.repo}`);
-        openActionsInBackground(task);
+        // Fork creation is now CONFIRMED complete (inspectRepositoryPage
+        // returned complete). Start the extra postForkReadyDelay wait which
+        // runs AFTER this confirmation — it is not part of the fork-creation
+        // wait and never starts before this point. The Actions tab opens only
+        // after the full delay has elapsed (completePostReadyOpen).
+        if (!task.forkConfirmedAt) {
+            task.forkConfirmedAt = now;
+            ss.set(TASK_KEY, task);
+            log(`Fork creation confirmed complete: ${task.owner}/${task.repo} — waiting ${CONFIG.postForkReadyDelay}ms after completion before opening Actions.`);
+            armPostReadyOpen(task);
+            return;
+        }
+        if (now < task.forkConfirmedAt + CONFIG.postForkReadyDelay) {
+            armPostReadyOpen(task);   // still inside the required delay; never open early
+            return;
+        }
+        completePostReadyOpen(task.id);
     }
 
     function scheduleForkCheck() {
@@ -673,6 +741,7 @@
         }
         if (monitor.pollTimer) { clearTimeout(monitor.pollTimer); monitor.pollTimer = 0; }
         if (monitor.expiryTimer) { clearTimeout(monitor.expiryTimer); monitor.expiryTimer = 0; }
+        if (monitor.openTimer) { clearTimeout(monitor.openTimer); monitor.openTimer = 0; }
         for (const { target, type, fn } of monitor.listeners) {
             try { target.removeEventListener(type, fn, true); } catch { /* ignore */ }
         }
@@ -766,6 +835,7 @@
             status: 'opening',
             repo: base,
             note: 'opened after fork redirect',
+            clicked: false,   // set true if the enable button is actually clicked in Phase 3
         });
         log(`Fork page reached: ${base} — opening Actions in a background tab.`);
 
@@ -807,7 +877,7 @@
         const checkFinished = () => {
             if (stopped) return;
             const rec = readAttempts()[attemptId];
-            if (rec && (rec.status === 'done' || rec.status === 'failed')) {
+            if (rec && isTerminalStatus(rec.status)) {
                 log('Background task finished:', rec.status, rec.note || '');
                 stopAll();
                 setTimeout(closeTab, 1500);
@@ -855,114 +925,30 @@
 
     // ---------------------------------------------------------------
     // Phase 3: the background tab on the fork's Actions page.
-    // Entry is gated by the attempt id in the URL hash, so only the tab
-    // opened for this attempt acts, and only on the right repository.
+    // Browser interaction ONLY — no body/permission API probe, no backend
+    // verification that Actions is enabled. The job is to attempt GitHub's
+    // first-time Actions authorization interaction, not to prove backend
+    // permission state. Entry is gated by the attempt id in the URL hash,
+    // so only the tab opened for this attempt acts, and only on the right
+    // repository.
     //
-    // On top of the original authorization flow the tab confirms the
-    // Actions-enabled state with two probes fired in parallel on every poll
-    // tick, combined with OR logic (enabled wins immediately; only two
-    // reliable "disabled" reads keep the flow waiting; anything else is
-    // "unknown" and never lets one probe's false override the other's true):
-    //   API probe  — GET /repos/{owner}/{repo}/actions/permissions using the
-    //                current browser session (GM_xmlhttpRequest first so the
-    //                manager sends cookies without any PAT, fetch as
-    //                fallback; 2xx enabled===true -> enabled, 2xx
-    //                enabled===false -> disabled; 401/403/404/network error/
-    //                timeout/JSON parse failure/anything else -> unknown).
-    //   Page probe — the EXISTING Actions-page detection: banner text
-    //                present -> disabled; fully rendered page that stayed
-    //                calm for 8s without the banner -> enabled; anything
-    //                transitional (404, still rendering, DOM read failure)
-    //                -> unknown. Absence of the banner alone is never
-    //                treated as enabled.
-    // When the combination is enabled, the attempt finishes at once and the
-    // tab closes; the API request is never awaited by the DOM loop, only one
-    // API request is in flight at a time, and any result that arrives after
-    // the attempt terminated (finish, reload handoff, or timeout) is dropped.
+    // Outcomes (all terminal; finish() is idempotent):
+    //   'no-action-needed' — rendered Actions page, no authorization button
+    //                        (nothing to click; NOT a failure)
+    //   'done'             — button found -> clicked once (clicked:true) and
+    //                        the page rendered normally afterwards without
+    //                        the pending-authorization banner / a clear error
+    //   'failed'           — clear failures: 404 after reloads, navigated
+    //                        away, click revealed 404, or the prompt was
+    //                        still shown after the limited verifyTimeout
+    //   'unknown'          — state could not be recognized (still loading /
+    //                        churning / DOM read failure at timeout); never
+    //                        fake success
+    // 404 pages still reload up to maxReloads (existing behaviour).
+    // `terminated` / `disposed` make late results no-ops; disposed covers
+    // the reload handoff, where the attempt stays open but this instance
+    // stops acting on it.
     // ---------------------------------------------------------------
-
-    // Actions-enabled API probe. Resolves to 'enabled' | 'disabled' |
-    // 'unknown'; never rejects. Measured 2026-12-27: api.github.com is
-    // reachable from a github.com page (CSP connect-src allows it and CORS
-    // returns Access-Control-Allow-Origin: *), but the endpoint requires
-    // authentication (401 even for public repos), GitHub's _gh_sess cookie is
-    // host-only to github.com (never sent to api.github.com), and a plain
-    // credentialed fetch is blocked anyway (wildcard ACAO without
-    // Allow-Credentials). A fine-grained PAT also returns 403 for this
-    // endpoint. So today the probe normally resolves 'unknown' — by design,
-    // which the OR combination absorbs (the page probe remains the primary
-    // signal); it returns 'enabled'/'disabled' whenever the session
-    // (manager-delivered cookies) or GitHub's cookie scoping does allow a
-    // successful read.
-    function probeActionsApi(repoNwo) {
-        const url = `https://api.github.com/repos/${repoNwo}/actions/permissions`;
-        const classify = (status, bodyText) => {
-            if (!(typeof status === 'number' && status >= 200 && status < 300)) return 'unknown';
-            let data = null;
-            try { data = JSON.parse(bodyText || ''); } catch { return 'unknown'; }
-            if (!data || typeof data !== 'object') return 'unknown';
-            if (data.enabled === true) return 'enabled';
-            if (data.enabled === false) return 'disabled';
-            return 'unknown';   // 2xx without a strict boolean `enabled`
-        };
-        return new Promise((resolve) => {
-            let settled = false;
-            let guard = 0;
-            const finish = (verdict) => {
-                if (settled) return;
-                settled = true;
-                if (guard) clearTimeout(guard);
-                resolve(verdict);
-            };
-            // Safety net for managers that ignore `timeout` / never call back:
-            // an unanswered probe must resolve unknown, and must never pile up.
-            guard = setTimeout(() => finish('unknown'), CONFIG.apiProbeTimeout + 2000);
-            if (typeof GM_xmlhttpRequest === 'function') {
-                try {
-                    GM_xmlhttpRequest({
-                        method: 'GET',
-                        url,
-                        headers: { Accept: 'application/vnd.github+json' },
-                        anonymous: false,    // send cookies (default; documented opt-out is true) — current browser session, no PAT
-                        timeout: CONFIG.apiProbeTimeout,
-                        onload: (res) => finish(classify(res && res.status, res && res.responseText)),
-                        onerror: () => finish('unknown'),
-                        ontimeout: () => finish('unknown'),
-                    });
-                    return;
-                } catch { /* fall through to fetch */ }
-            }
-            if (typeof fetch === 'function') {
-                let controller = null;
-                try { controller = typeof AbortController === 'function' ? new AbortController() : null; }
-                catch { controller = null; }
-                const timer = controller
-                    ? setTimeout(() => { try { controller.abort(); } catch { /* ignore */ } }, CONFIG.apiProbeTimeout)
-                    : 0;
-                fetch(url, {
-                    method: 'GET',
-                    headers: { Accept: 'application/vnd.github+json' },
-                    credentials: 'include',
-                    signal: controller ? controller.signal : undefined,
-                })
-                    .then((res) => res.text().then((bodyText) => finish(classify(res && res.status, bodyText))))
-                    .catch(() => finish('unknown'))
-                    .finally(() => { if (timer) clearTimeout(timer); });
-                return;
-            }
-            finish('unknown');
-        });
-    }
-
-    // OR combination of the two Actions-enabled probes:
-    //   any 'enabled'   -> 'enabled'  (one probe's false never overrides the other's true)
-    //   both 'disabled' -> 'disabled'
-    //   anything else   -> 'unknown'
-    const combineProbeVerdicts = (apiVerdict, pageVerdict) => {
-        if (apiVerdict === 'enabled' || pageVerdict === 'enabled') return 'enabled';
-        if (apiVerdict === 'disabled' && pageVerdict === 'disabled') return 'disabled';
-        return 'unknown';
-    };
 
     function findEnableButton(root) {
         const candidates = root.querySelectorAll(
@@ -991,9 +977,9 @@
 
         // First terminal verdict wins: finish() is idempotent, and the
         // `terminated` / `disposed` flags below make every late result
-        // (API response, verify-loop tick, timer) a no-op. disposed covers
-        // the reload handoff, where the attempt stays open but this script
-        // instance stops acting on it.
+        // (post-click tick, timer) a no-op. disposed covers the reload
+        // handoff, where the attempt stays open but this script instance
+        // stops acting on it.
         let terminated = false;
         let disposed = false;
         const finish = (status, note, closeDelay) => {
@@ -1020,71 +1006,123 @@
 
             const reloadKey = `ghfaa:reloads:${attemptId}`;
             const deadline = Date.now() + CONFIG.pageTimeout;
-            let calmTicks = 0;
             let lastLen = -1;
+            let stableTicks = 0;
 
-            // Latest verdicts of the two probes. The page verdict is refreshed
-            // on every tick below; the API verdict is refreshed asynchronously
-            // and never awaited by the DOM loop (so a slow API request can
-            // never delay the page detection or the enable-button flow).
-            let pageVerdict = 'unknown';
-            let apiVerdict = 'unknown';
-            let apiInFlight = false;
-            const fireApiProbe = () => {
-                if (terminated || disposed || apiInFlight) return;   // no duplicate request while one is in flight
-                apiInFlight = true;
-                probeActionsApi(rec.repo)
-                    .then((verdict) => {
-                        apiInFlight = false;
-                        if (terminated || disposed) return;   // late result after termination: drop
-                        apiVerdict = verdict;
-                        // OR combination: any probe 'enabled' ends the attempt at
-                        // once; 'disabled' / 'unknown' from the API never
-                        // overrides a page 'enabled' (that would already have
-                        // terminated) and never blocks the enable-button flow.
-                        if (combineProbeVerdicts(apiVerdict, pageVerdict) === 'enabled') {
-                            finish('done', 'actions enabled (API probe)', 2500);
-                        }
-                    })
-                    .catch(() => { apiInFlight = false; });
+            // Read the current page text/title/rendered-ness. A DOM read
+            // failure degrades to the empty reading (unknown) — it never
+            // throws out of the loop and never counts toward any success.
+            function readPageState() {
+                try {
+                    const text = normalize(document.body && document.body.innerText);
+                    const pageTitle = document.title || '';
+                    return {
+                        text,
+                        pageTitle,
+                        rendered: document.readyState === 'complete' && text.length > 200,
+                    };
+                } catch {
+                    return { text: '', pageTitle: '', rendered: false };
+                }
+            }
+
+            const is404 = (reading) => reading.text.includes(CONFIG.notFoundText)
+                || /^Page not found/i.test(reading.pageTitle);
+
+            const remainsOnActionsPage = () => {
+                const here = location.pathname.replace(/\/+$/, '');
+                return here === expected || here.startsWith(`${expected}/`);
             };
 
-            while (!terminated && !disposed && Date.now() < deadline) {
-                fireApiProbe();
+            // Track whether the rendered content is stable between readings
+            // (two consecutive polls with ~same text). Used only to avoid
+            // concluding from a single mid-render/DOM-churn snapshot.
+            function trackStability(reading) {
+                if (reading.rendered && Math.abs(reading.text.length - lastLen) <= 3) {
+                    stableTicks += 1;
+                } else {
+                    stableTicks = 0;
+                }
+                lastLen = reading.text.length;
+                return stableTicks;
+            }
 
+            // Limited post-click wait: after the click the page may navigate
+            // or re-render. Completion is a RENDERED expected Actions page
+            // with no pending-authorization banner and no clear error — NOT
+            // "the banner/button disappeared" alone (a loading or 404 page is
+            // not success). No backend permission verification is performed.
+            //   clear completion -> 'done'
+            //   clear failure    -> 'failed' (404 / navigated away / prompt persists)
+            //   still loading    -> wait up to verifyTimeout
+            //   unrecognizable   -> 'unknown' (never fake success)
+            async function waitForPostClickOutcome() {
+                const verifyDeadline = Date.now() + CONFIG.verifyTimeout;
+                let verifyLastLen = -1;
+                let verifyStable = 0;
+                let lastReading = null;
+                while (!terminated && !disposed && Date.now() < verifyDeadline) {
+                    await sleep(CONFIG.pollInterval);
+                    if (terminated || disposed) return;
+                    if (!remainsOnActionsPage()) {
+                        finish('failed', 'tab navigated away from the Actions page', 2000);
+                        return;
+                    }
+                    const reading = readPageState();
+                    lastReading = reading;
+                    if (is404(reading)) {
+                        finish('failed', 'enable button clicked, but the page went to 404', 4000);
+                        return;
+                    }
+                    if (!reading.rendered) {   // still loading: limited wait
+                        verifyStable = 0;
+                        verifyLastLen = reading.text.length;
+                        continue;
+                    }
+                    if (reading.text.includes(CONFIG.warningText)) {
+                        // Still showing the authorization prompt: not complete.
+                        // Keep waiting (limited), never report success.
+                        verifyStable = 0;
+                        verifyLastLen = reading.text.length;
+                        continue;
+                    }
+                    if (Math.abs(reading.text.length - verifyLastLen) <= 3) {
+                        verifyStable += 1;
+                    } else {
+                        verifyStable = 0;
+                    }
+                    verifyLastLen = reading.text.length;
+                    if (verifyStable >= 1) {
+                        // Rendered expected Actions page, no prompt, no error.
+                        finish('done', 'workflows enabled', 2500);
+                        return;
+                    }
+                }
+                if (terminated || disposed) return;
+                if (lastReading && lastReading.rendered && lastReading.text.includes(CONFIG.warningText)) {
+                    finish('failed', 'enable button clicked, but the warning never went away', 4000);
+                    return;
+                }
+                finish('unknown',
+                    'enable button clicked, but the page state was not recognizable (still loading or churning)',
+                    4000);
+            }
+
+            while (!terminated && !disposed && Date.now() < deadline) {
                 await sleep(CONFIG.pollInterval);
                 if (terminated || disposed) return;
 
                 // If this tab navigated somewhere else, stop touching buttons.
-                const here = location.pathname.replace(/\/+$/, '');
-                if (!(here === expected || here.startsWith(`${expected}/`))) {
+                if (!remainsOnActionsPage()) {
                     finish('failed', 'tab navigated away from the Actions page', 2000);
                     return;
                 }
 
-                // Page probe evidence; a DOM read failure only degrades the
-                // page probe to unknown — it must never break the API probe.
-                let text = '';
-                let rendered = false;
-                let pageTitle = '';
-                try {
-                    text = normalize(document.body && document.body.innerText);
-                    pageTitle = document.title || '';
-                    rendered = document.readyState === 'complete' && text.length > 200;
-                } catch { text = ''; rendered = false; pageTitle = ''; }
-
-                // Page content still changing (turbo render, polling): the
-                // "settled, no banner" conclusion must wait for real calm.
-                if (Math.abs(text.length - lastLen) > 3) {
-                    calmTicks = 0;
-                    lastLen = text.length;
-                }
+                const reading = readPageState();
 
                 // Fork may still be materializing: retry the page a few times.
-                // A 404 is an inconclusive page probe ('unknown'), not "disabled".
-                if (text.includes(CONFIG.notFoundText) || /^Page not found/i.test(pageTitle)) {
-                    calmTicks = 0;
-                    pageVerdict = 'unknown';
+                // A 404 is an inconclusive page state, not a success/failure verdict.
+                if (is404(reading)) {
                     const reloads = Number(ss.get(reloadKey) || 0);
                     if (reloads < CONFIG.maxReloads) {
                         ss.set(reloadKey, reloads + 1);
@@ -1097,61 +1135,46 @@
                     return;
                 }
 
-                // Page probe verdict, reusing the existing detection logic:
-                //   banner text present                     -> 'disabled'
-                //   fully rendered + 16 calm ticks, no banner -> 'enabled'
-                //   anything else (still loading / churn)   -> 'unknown'
-                // Absence of the banner alone is NEVER 'enabled'.
-                if (text.includes(CONFIG.warningText)) {
-                    calmTicks = 0;
-                    pageVerdict = 'disabled';
-                } else if (rendered) {
-                    calmTicks += 1;
-                    pageVerdict = calmTicks >= 16 ? 'enabled' : 'unknown'; // 16 * 500ms = 8s without banner
-                } else {
-                    pageVerdict = 'unknown';
-                }
+                const stable = trackStability(reading);
 
-                // OR combination: any probe 'enabled' terminates immediately;
-                // only both 'disabled' means "still disabled" (run the existing
-                // authorization flow); every other combination is 'unknown'.
-                const combined = combineProbeVerdicts(apiVerdict, pageVerdict);
-                if (combined === 'enabled') {
-                    finish('done',
-                        pageVerdict === 'enabled'
-                            ? 'no disabled-workflow banner (already enabled or no workflows)'
-                            : 'actions enabled (API probe)',
-                        2500);
-                    return;
-                }
-
-                if (pageVerdict === 'disabled') {
-                    let button = null;
-                    try { button = findEnableButton(document); } catch { button = null; }
-                    if (!button) continue;
-
+                // 2.2 Found the authorization button: click ONCE, record that
+                // the click actually ran, then wait for navigation/render.
+                let button = null;
+                try { button = findEnableButton(document); } catch { button = null; }
+                if (button) {
                     log('Found the official enable button; clicking it.');
-                    button.click();
-
-                    const verifyDeadline = Date.now() + CONFIG.verifyTimeout;
-                    while (!terminated && !disposed && Date.now() < verifyDeadline) {
-                        fireApiProbe();
-                        await sleep(CONFIG.pollInterval);
-                        if (terminated || disposed) return;
-                        let nowText = null;
-                        try { nowText = normalize(document.body && document.body.innerText); }
-                        catch { nowText = null; }   // DOM read failure: page probe unknown, keep verifying
-                        if (nowText !== null && !nowText.includes(CONFIG.warningText)) {
-                            finish('done', 'workflows enabled', 2500);
-                            return;
-                        }
+                    try {
+                        button.click();
+                    } catch (error) {
+                        log('Enable button click threw:', error);
+                        finish('failed', 'enable button click failed', 4000);
+                        return;
                     }
-                    finish('failed', 'enable button clicked, but the warning never went away', 4000);
+                    writeAttempt(attemptId, { clicked: true });
+                    await waitForPostClickOutcome();
                     return;
                 }
+
+                // 2.1 No authorization button present.
+                if (reading.rendered) {
+                    if (reading.text.includes(CONFIG.warningText)) {
+                        // Explicit "enable workflows" prompt is visible but no
+                        // button is available yet: never misjudge this as done.
+                        continue;
+                    }
+                    if (stable >= 1) {
+                        finish('no-action-needed',
+                            'no authorization button on the Actions page; nothing to do',
+                            2500);
+                        return;
+                    }
+                }
+                // Still loading / not yet stable -> keep detecting (pageTimeout bounds it).
             }
 
-            if (!terminated && !disposed) finish('failed', 'timed out waiting for the authorization UI', 3000);
+            if (!terminated && !disposed) {
+                finish('unknown', 'timed out waiting for a recognizable Actions page state', 3000);
+            }
         })().catch((error) => {
             log('Unexpected error:', error);
             finish('failed', `unexpected error: ${error && error.message}`, 3000);
