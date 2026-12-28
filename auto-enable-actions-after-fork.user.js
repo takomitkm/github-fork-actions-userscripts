@@ -177,7 +177,15 @@
     const isTerminalStatus = (status) => TERMINAL_STATUSES.has(status);
 
     const log = (...args) => console.info('[Fork Auto Actions]', ...args);
-    const normalize = (text) => (text || '').replace(/\s+/g, ' ').trim();
+    // Normalize typographic quotes to ASCII as well: GitHub's real fork banner
+    // renders "Workflows aren’t ..." with a curly apostrophe (U+2019), while
+    // the configured banner text uses a straight one. Without this the known
+    // disabled banner is not matched and Phase 3 falls into 'unknown'.
+    const normalize = (text) => (text || '')
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(/[\u201C\u201D]/g, '"')
+        .replace(/\s+/g, ' ')
+        .trim();
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const freshAttempt = (t, now = Date.now()) => typeof t === 'number' && now - t < CONFIG.attemptTTL;
     const uuid = () => (crypto.randomUUID

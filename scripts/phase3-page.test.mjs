@@ -639,6 +639,26 @@ function makeEnableButton(env, on) {
   }
 }
 
+// 13i. Real GitHub banner uses a curly apostrophe ("Workflows aren’t ..."):
+//      must still be recognized as the known disabled banner and click.
+{
+  const curlyBanner = 'Workflows aren’t being run on this forked repository ' + 'z'.repeat(220);
+  const env = createPageEnv({ text: curlyBanner });
+  env.state.buttons = makeEnableButton(env, (st) => {
+    st.text = CALM_NO_BANNER;
+    st.buttons = [];
+  });
+  try {
+    env.run();
+    await sleep(500);
+    const rec = env.attempt();
+    check('curly apostrophe banner: recognized and clicked once', env.state.clicks === 1);
+    check('curly apostrophe banner: completes done', rec && rec.status === 'done');
+  } finally {
+    env.timers.cleanup();
+  }
+}
+
 console.log(failures === 0 ? 'PHASE3 PAGE: PASS' : `PHASE3 PAGE: FAIL (${failures} failure(s))`);
 if (typeof Deno !== 'undefined') Deno.exit(failures ? 1 : 0);
 else process.exit(failures ? 1 : 0);
